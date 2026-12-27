@@ -1,12 +1,12 @@
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-#[derive(Clone, Default)]
-pub struct PetHitTestState(Arc<RwLock<HitTestLayout>>);
+#[derive(Default)]
+pub struct PetHitTestState(RwLock<HitTestLayout>);
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct HitTestLayout {
     passthrough: bool,
     cursor_ignored: bool,
@@ -16,6 +16,58 @@ struct HitTestLayout {
 }
 
 impl HitTestLayout {
+    fn apply(&mut self, request: LayoutRequest, scale: f64) -> Result<(), String> {
+        // 同一张立绘变更位置时复用已有像素区间，不克隆整张蒙版，也不覆盖鼠标钩子刚更新的状态。
+        self.pet = match request.pet {
+            None => None,
+            Some(pet) => {
+                if pet.image_width == 0 || pet.image_height == 0 {
+                    return Err("桌宠立绘尺寸无效".into());
+                }
+                let rows = match pet.rows {
+                    Some(rows) if rows.len() == pet.image_height as usize => rows,
+                    Some(_) => return Err("立绘蒙版高度不符".into()),
+                    None => {
+                        let current = self
+                            .pet
+                            .as_mut()
+                            .filter(|p| {
+                                p.image_width == pet.image_width
+                                    && p.image_height == pet.image_height
+                            })
+                            .ok_or("缺少立绘蒙版")?;
+                        std::mem::take(&mut current.rows)
+                    }
+                };
+                Some(PetMask {
+                    rect: pet.rect.scaled(scale),
+                    image_width: pet.image_width,
+                    image_height: pet.image_height,
+                    rows,
+                })
+            }
+        };
+        self.interactive = request
+            .interactive
+            .iter()
+            .map(|r| r.scaled(scale))
+            .collect();
+        Ok(())
+    }
+
+    fn pointer(&mut self, x: f64, y: f64) -> (Option<bool>, Option<bool>) {
+        let hovered = !self.passthrough && self.pet.as_ref().is_some_and(|pet| pet.contains(x, y));
+        let ignored = self.passthrough
+            || (!hovered && !self.interactive.iter().any(|rect| rect.contains(x, y)));
+        let changes = (
+            (self.cursor_ignored != ignored).then_some(ignored),
+            (self.pet_hovered != hovered).then_some(hovered),
+        );
+        self.cursor_ignored = ignored;
+        self.pet_hovered = hovered;
+        changes
+    }
+
     fn accepts_pointer(&self, x: f64, y: f64) -> bool {
         self.interactive.iter().any(|rect| rect.contains(x, y))
             || self.pet.as_ref().is_some_and(|pet| pet.contains(x, y))
@@ -45,7 +97,7 @@ pub struct PetMaskRequest {
     rect: Rect,
     image_width: u32,
     image_height: u32,
-    rows: Vec<Vec<AlphaRun>>,
+    rows: Option<Vec<Vec<AlphaRun>>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -54,7 +106,6 @@ pub struct AlphaRun {
     end: u32,
 }
 
-#[derive(Clone)]
 struct PetMask {
     rect: Rect,
     image_width: u32,
@@ -139,41 +190,31 @@ fn resize_preserving_bottom_center(
     Ok(())
 }
 
+fn window_height(height: f64, scale: f64) -> u32 {
+    // 窗口边界按逻辑像素约束后再换算到当前显示器的物理像素。
+    (height.clamp(230.0, 760.0) * scale).ceil() as u32
+}
+
 pub fn update_layout(app: &AppHandle, request: LayoutRequest) -> Result<(), String> {
-    let scale = request.scale_factor.max(0.1);
+    let scale = request.scale_factor.clamp(0.1, 10.0);
+    let desired_height = window_height(request.content_height, scale);
+    let visible_height = (request.content_height.clamp(1.0, 760.0) * scale).ceil() as u32;
     let state = app.state::<PetHitTestState>();
-    let previous = state.0.read().map_err(|_| "命中测试状态不可用")?.clone();
-    let layout = HitTestLayout {
-        passthrough: previous.passthrough,
-        cursor_ignored: previous.cursor_ignored,
-        pet_hovered: previous.pet_hovered,
-        interactive: request
-            .interactive
-            .iter()
-            .map(|rect| rect.scaled(scale))
-            .collect(),
-        pet: request.pet.map(|pet| PetMask {
-            rect: pet.rect.scaled(scale),
-            image_width: pet.image_width,
-            image_height: pet.image_height,
-            rows: pet.rows,
-        }),
-    };
-    *state.0.write().map_err(|_| "命中测试状态不可用")? = layout;
+    state
+        .0
+        .write()
+        .map_err(|_| "命中测试状态不可用")?
+        .apply(request, scale)?;
 
     let window = app
         .get_webview_window("pet")
         .ok_or_else(|| "找不到桌宠窗口".to_string())?;
     let size = window.outer_size().map_err(|error| error.to_string())?;
-    let desired_height = (request.content_height * scale).ceil().clamp(230.0, 760.0) as u32;
-    // Grow to make room for bubbles, but do not shrink again while the app is
-    // running. Removing a bubble reflows Chromium before the top-level HWND
-    // resize is composited, which can expose a one-frame downward jump. The
-    // unused transparent area remains pixel-click-through, so retaining the
-    // larger window has no interaction cost. A new launch starts at 230 px.
+    // 运行中只增高，不在气泡消失时缩窗，以免窗口底部跳动。透明区仍可穿透。
     if desired_height > size.height.saturating_add(2) {
         resize_preserving_bottom_center(&window, size, desired_height)?;
     }
+    crate::action_book::update_height(app, visible_height);
     Ok(())
 }
 
@@ -191,8 +232,7 @@ pub fn set_passthrough(app: &AppHandle, enabled: bool) {
     let _ = app.emit("pet-hover-changed", false);
 }
 
-/// Called only from real low-level mouse events. It performs no work while the
-/// pointer remains in the same hit-test state, avoiding high-frequency IPC.
+/// 只在真实鼠标事件中检查命中区，状态未变化时不发送 IPC。
 #[cfg(windows)]
 pub fn update_mouse_position(app: &AppHandle, screen_x: i32, screen_y: i32) {
     use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::ScreenToClient};
@@ -210,38 +250,17 @@ pub fn update_mouse_position(app: &AppHandle, screen_x: i32, screen_y: i32) {
         return;
     }
 
-    let (desired_ignore, desired_pet_hover) = match app.state::<PetHitTestState>().0.read() {
-        Ok(layout) => {
-            let pet_hovered = !layout.passthrough
-                && layout
-                    .pet
-                    .as_ref()
-                    .is_some_and(|pet| pet.contains(point.x as f64, point.y as f64));
-            (
-                layout.passthrough
-                    || !layout.accepts_pointer(point.x as f64, point.y as f64),
-                pet_hovered,
-            )
-        }
+    let (ignore, hover) = match app.state::<PetHitTestState>().0.write() {
+        Ok(mut layout) => layout.pointer(point.x as f64, point.y as f64),
         Err(_) => return,
     };
-    let (ignore_changed, hover_changed) = match app.state::<PetHitTestState>().0.write() {
-        Ok(mut layout) => {
-            let ignore_changed = layout.cursor_ignored != desired_ignore;
-            let hover_changed = layout.pet_hovered != desired_pet_hover;
-            layout.cursor_ignored = desired_ignore;
-            layout.pet_hovered = desired_pet_hover;
-            (ignore_changed, hover_changed)
-        }
-        Err(_) => return,
-    };
-    if ignore_changed {
-        if let Err(error) = window.set_ignore_cursor_events(desired_ignore) {
-            crate::logger::error(format!("切换桌宠鼠标穿透失败: {error}"));
+    if let Some(value) = ignore {
+        if let Err(error) = window.set_ignore_cursor_events(value) {
+            log_warn!("切换桌宠鼠标穿透失败：{error}");
         }
     }
-    if hover_changed {
-        let _ = app.emit("pet-hover-changed", desired_pet_hover);
+    if let Some(value) = hover {
+        let _ = app.emit("pet-hover-changed", value);
     }
 }
 
@@ -278,7 +297,53 @@ pub fn screen_point_hits_pet(_: &AppHandle, _: i32, _: i32) -> bool {
     false
 }
 
-/// No window subclassing is needed: the global input hook drives hit testing.
-pub fn install(_: &tauri::WebviewWindow, _: PetHitTestState) -> Result<(), String> {
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn layout(x: f64, rows: Option<Vec<Vec<AlphaRun>>>) -> LayoutRequest {
+        LayoutRequest {
+            scale_factor: 2.0,
+            interactive: vec![],
+            content_height: 300.0,
+            pet: Some(PetMaskRequest {
+                rect: Rect {
+                    x,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                image_width: 2,
+                image_height: 1,
+                rows,
+            }),
+        }
+    }
+
+    #[test]
+    fn moving_pet_reuses_mask_and_preserves_passthrough() {
+        let mut state = HitTestLayout::default();
+        assert!(state.apply(layout(5.0, None), 2.0).is_err());
+        state
+            .apply(
+                layout(5.0, Some(vec![vec![AlphaRun { start: 1, end: 2 }]])),
+                2.0,
+            )
+            .unwrap();
+        assert!(!state.accepts_pointer(19.0, 1.0));
+        assert!(state.accepts_pointer(20.0, 1.0));
+        assert_eq!(state.pointer(20.0, 1.0), (None, Some(true)));
+        assert_eq!(state.pointer(20.0, 1.0), (None, None));
+        state.passthrough = true;
+        state.apply(layout(10.0, None), 2.0).unwrap();
+        assert!(!state.accepts_pointer(20.0, 1.0));
+        assert!(state.accepts_pointer(30.0, 1.0));
+        assert_eq!(state.pointer(30.0, 1.0), (Some(true), Some(false)));
+        assert!(!state.accepts_pointer(40.0, 1.0));
+    }
+    #[test]
+    fn high_dpi_keeps_the_full_bubble() {
+        assert_eq!(window_height(600.0, 2.0), 1200);
+        assert_eq!(window_height(100.0, 1.5), 345);
+        assert_eq!(window_height(900.0, 1.0), 760);
+    }
 }

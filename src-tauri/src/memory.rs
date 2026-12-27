@@ -1,222 +1,178 @@
+//! 以可读文档为记忆来源。主对话只取有限的常用信息和命中行；需要细节时由主会话按目录翻阅。
 use crate::db::DbState;
-use crate::memory_store::StoredMemory;
-use serde::Deserialize;
-use std::collections::HashSet;
+use crate::memory_store::{self, Document};
+use rusqlite::Connection;
+use tauri::{AppHandle, Emitter, State};
 
-#[derive(Clone)]
-pub struct MemoryConfig {
-    pub embedding_base_url: String,
-    pub embedding_model: String,
-    pub embedding_api_key: String,
-    pub embedding_dimension: u32,
-}
-impl MemoryConfig {
-    pub fn is_complete(&self) -> bool {
-        !self.embedding_base_url.is_empty()
-            && !self.embedding_model.is_empty()
-            && !self.embedding_api_key.is_empty()
-            && self.embedding_dimension > 0
-    }
-}
-#[derive(Deserialize)]
-struct EmbeddingResponse {
-    data: Vec<EmbeddingItem>,
-}
-#[derive(Deserialize)]
-struct EmbeddingItem {
-    embedding: Vec<f32>,
+#[tauri::command]
+pub async fn list_memories(db_state: State<'_, DbState>) -> Result<Vec<Document>, String> {
+    let conn = db_state.0.lock().await;
+    memory_store::list(&conn).map_err(|e| e.to_string())
 }
 
-pub async fn embed(config: &MemoryConfig, text: &str) -> Result<Vec<f32>, String> {
-    if !config.is_complete() {
-        return Err("长期记忆 embedding 尚未配置".into());
-    }
-    let response = reqwest::Client::new()
-        .post(format!(
-            "{}/embeddings",
-            config.embedding_base_url.trim_end_matches('/')
-        ))
-        .bearer_auth(&config.embedding_api_key)
-        .json(&serde_json::json!({"model":config.embedding_model,"input":text}))
-        .send()
-        .await
-        .map_err(|e| format!("Embedding 请求失败：{e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("Embedding 返回 {}", response.status()));
-    }
-    let value: EmbeddingResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Embedding 响应无效：{e}"))?;
-    let vector = value
-        .data
-        .into_iter()
-        .next()
-        .map(|v| v.embedding)
-        .ok_or("Embedding 响应缺少向量")?;
-    if vector.len() != config.embedding_dimension as usize {
-        return Err(format!(
-            "Embedding 维度不匹配：配置 {}，实际 {}",
-            config.embedding_dimension,
-            vector.len()
-        ));
-    }
-    Ok(vector)
-}
-pub async fn health(config: &MemoryConfig) -> bool {
-    config.is_complete()
-}
-pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let (mut dot, mut aa, mut bb) = (0.0, 0.0, 0.0);
-    for (x, y) in a.iter().zip(b) {
-        let (x, y) = (*x as f64, *y as f64);
-        dot += x * y;
-        aa += x * x;
-        bb += y * y
-    }
-    if aa == 0.0 || bb == 0.0 {
-        0.0
-    } else {
-        dot / (aa.sqrt() * bb.sqrt())
-    }
-}
-fn terms(text: &str) -> HashSet<String> {
-    let chars: Vec<char> = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
-        .collect();
-    let mut out = HashSet::new();
-    for c in &chars {
-        out.insert(c.to_string());
-    }
-    for w in chars.windows(2) {
-        out.insert(w.iter().collect());
-    }
-    out
-}
-fn lexical(query: &HashSet<String>, text: &str) -> f64 {
-    if query.is_empty() {
-        return 0.0;
-    }
-    let other = terms(text);
-    query.intersection(&other).count() as f64 / query.len() as f64
-}
-fn freshness(updated: i64, now: i64) -> f64 {
-    let days = ((now - updated).max(0) as f64) / 86_400_000.0;
-    (-days / 180.0).exp()
-}
-
-const MIN_SEMANTIC: f64 = 0.42;
-const MIN_RELEVANCE: f64 = 0.44;
-const EXACT_LEXICAL: f64 = 0.55;
-const MAX_RELATIVE_GAP: f64 = 0.08;
-const MAX_RECALL_RESULTS: usize = 4;
-
-fn relevance(semantic: f64, lexical: f64) -> f64 {
-    semantic * 0.82 + lexical * 0.18
-}
-
-fn is_relevant(semantic: f64, lexical: f64) -> bool {
-    (semantic >= MIN_SEMANTIC && relevance(semantic, lexical) >= MIN_RELEVANCE)
-        || lexical >= EXACT_LEXICAL
-}
-
-pub async fn recall(
-    db: &DbState,
-    config: &MemoryConfig,
-    query: &str,
-) -> Result<Vec<String>, String> {
-    log_info!("memory recall started: query={query}");
-    if query.trim().is_empty() {
-        log_info!("memory recall skipped: empty query");
-        return Ok(vec![]);
-    }
-    if !config.is_complete() {
-        log_warn!("memory recall skipped: embedding not configured");
-        return Ok(vec![]);
-    }
-    log_info!("memory recall step=embedding request: model={}, dimensions={}, query={query}", config.embedding_model, config.embedding_dimension);
-    let query_vector = embed(config, query).await?;
-    log_info!("memory recall step=embedding ready: actual_dimensions={}", query_vector.len());
-    let memories = {
-        let conn = db.0.lock().await;
-        crate::memory_store::list_active(&conn, 5000).map_err(|e| e.to_string())?
+#[tauri::command]
+pub async fn update_memory_document(
+    app: AppHandle,
+    db_state: State<'_, DbState>,
+    id: String,
+    body: String,
+    revision: i64,
+) -> Result<Document, String> {
+    let saved = {
+        let conn = db_state.0.lock().await;
+        let doc = memory_store::get(&conn, &id).map_err(|_| "记忆文档不存在")?;
+        if doc.revision != revision {
+            return Err("记忆文档已有新版本，请重新读取后再保存".into());
+        }
+        memory_store::save(&conn, &doc, &body, "manual")?
     };
-    log_info!("memory recall step=sqlite candidates loaded: count={}", memories.len());
-    let query_terms = terms(query);
-    log_info!("memory recall step=lexical terms built: count={}, terms={:?}", query_terms.len(), query_terms);
-    let now = chrono::Utc::now().timestamp_millis();
-    let candidate_count = memories.len();
-    let mut ranked: Vec<(f64, StoredMemory)> = Vec::new();
-    for memory in memories {
-        let semantic = memory.embedding.as_ref().map(|v| cosine(&query_vector, v)).unwrap_or(0.0).max(0.0);
-        let keyword = lexical(&query_terms, &memory.text);
-        let relevance_score = relevance(semantic, keyword);
-        let freshness_score = freshness(memory.updated_at, now);
-        let recall_boost = ((memory.recall_count as f64 + 1.0).ln() / 10.0).min(1.0);
-        let score = semantic * 0.62
-            + keyword * 0.18
-            + memory.importance * 0.10
-            + memory.confidence * 0.05
-            + freshness_score * 0.03
-            + recall_boost * 0.02;
-        let accepted = is_relevant(semantic, keyword);
-        log_info!("memory recall candidate: id={}, accepted={}, semantic={:.6}, lexical={:.6}, relevance={:.6}, importance={:.6}, confidence={:.6}, freshness={:.6}, recall_boost={:.6}, final_score={:.6}, topic={}, subtopic={}, content={}", memory.id, accepted, semantic, keyword, relevance_score, memory.importance, memory.confidence, freshness_score, recall_boost, score, memory.topic, memory.subtopic, memory.text);
-        if accepted {
-            ranked.push((score, memory));
+    let _ = app.emit("memory-documents-changed", ());
+    Ok(saved)
+}
+
+pub fn context(conn: &Connection, query: &str, limit: usize) -> String {
+    match memory_store::list(conn) {
+        Ok(docs) => excerpt(&docs, query, limit),
+        Err(error) => {
+            log_warn!("读取记忆文档失败，继续对话：{error}");
+            String::new()
         }
     }
-    log_info!("memory recall step=absolute relevance filter: input={}, accepted={}, min_semantic={}, min_relevance={}, exact_lexical={}", candidate_count, ranked.len(), MIN_SEMANTIC, MIN_RELEVANCE, EXACT_LEXICAL);
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (index, (score, memory)) in ranked.iter().enumerate() {
-        log_info!("memory recall sorted[{}]: id={}, score={:.6}, content={}", index + 1, memory.id, score, memory.text);
-    }
-    if let Some((best_score, _)) = ranked.first() {
-        let best_score = *best_score;
-        let relative_floor = best_score - MAX_RELATIVE_GAP;
-        ranked.retain(|(score, _)| *score >= relative_floor);
-        log_info!("memory recall step=relative score filter: best_score={:.6}, max_gap={}, relative_floor={:.6}, remaining={}", best_score, MAX_RELATIVE_GAP, relative_floor, ranked.len());
-    }
-    ranked.truncate(MAX_RECALL_RESULTS);
-    let ids = ranked.iter().map(|(_, m)| m.id.clone()).collect::<Vec<_>>();
-    log_info!("memory recall step=topk selected: topk={}, selected={}, ids={:?}", MAX_RECALL_RESULTS, ids.len(), ids);
-    {
-        let conn = db.0.lock().await;
-        crate::memory_store::mark_recalled(&conn, &ids).map_err(|e| e.to_string())?;
-    }
-    let results = ranked
-        .into_iter()
-        .map(|(_, m)| format!("[{} / {}] {}", m.topic, m.subtopic, m.text))
-        .collect::<Vec<_>>();
-    log_info!("memory recall completed: query={query}, result_count={}, results={:?}", results.len(), results);
-    Ok(results)
 }
+
+/// 只匹配字面线索。按段落保留原文和来源，避免把整份文档在每轮对话中重复发送。
+fn excerpt(docs: &[Document], query: &str, limit: usize) -> String {
+    let query = query.chars().take(160).collect::<String>().to_lowercase();
+    let mut clues = Vec::new();
+    for token in query.split(|c: char| !c.is_alphanumeric()) {
+        if token.is_ascii() {
+            if token.len() >= 2 {
+                clues.push(token.to_owned());
+            }
+        } else {
+            let chars = token.chars().collect::<Vec<_>>();
+            for pair in chars.windows(2) {
+                let pair = pair.iter().collect::<String>();
+                if ![
+                    "我想", "可以", "什么", "你说", "还是", "记得", "喜欢", "我的", "我是", "以前",
+                    "一下",
+                ]
+                .contains(&pair.as_str())
+                {
+                    clues.push(pair);
+                }
+            }
+        }
+        if clues.len() >= 32 {
+            break;
+        }
+    }
+    clues.truncate(32);
+    let mut matches = Vec::new();
+    let mut profile = Vec::new();
+    let mut preferences = Vec::new();
+    for doc in docs {
+        for line in doc
+            .body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !memory_store::sensitive(line))
+        {
+            let hit = if clues.is_empty() {
+                false
+            } else {
+                let lower = line.to_lowercase();
+                clues.iter().any(|s| lower.contains(s))
+            };
+            if hit {
+                matches.push((doc.title, line));
+            } else if matches!(doc.id.as_str(), "preferences" | "profile") {
+                let defaults = if doc.id == "preferences" {
+                    &mut preferences
+                } else {
+                    &mut profile
+                };
+                if defaults.len() < 4 {
+                    defaults.push((doc.title, line));
+                }
+            }
+        }
+    }
+    let mut result = String::new();
+    let mut remaining = limit;
+    for (title, line) in matches.into_iter().chain(preferences).chain(profile) {
+        if remaining <= title.chars().count() + 4 {
+            break;
+        }
+        let row: String = format!("【{title}】{line}\n")
+            .chars()
+            .take(remaining.min(360))
+            .collect();
+        remaining -= row.chars().count();
+        result.push_str(&row);
+        if !result.ends_with('\n') && remaining > 0 {
+            result.push('\n');
+            remaining -= 1;
+        }
+    }
+    result
+}
+
+/// 查询只接受预设文档键和可选原文关键字，无法把模型提供的字符串当成磁盘路径。
+pub fn read_section(conn: &Connection, id: &str, keyword: &str) -> Result<String, String> {
+    let doc = memory_store::get(conn, id).map_err(|_| "该记忆分类不存在")?;
+    let keyword = keyword.trim().to_lowercase();
+    let lines = doc
+        .body
+        .lines()
+        .filter(|line| !memory_store::sensitive(line))
+        .filter(|line| keyword.is_empty() || line.to_lowercase().contains(&keyword))
+        .take(60)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.trim().is_empty() {
+        return Ok("没有相关记录".into());
+    }
+    Ok(lines.chars().take(2400).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn cosine_identity() {
-        assert!((cosine(&[1.0, 2.0], &[1.0, 2.0]) - 1.0).abs() < 1e-6)
-    }
-    #[test]
-    fn lexical_matches_chinese() {
-        assert!(lexical(&terms("低糖食物"), "用户不喜欢甜食，偏好低糖") > 0.2)
-    }
-    #[test]
-    fn freshness_decays() {
-        assert!(freshness(0, 0) > freshness(0, 86_400_000 * 365))
-    }
-    #[test]
-    fn weak_semantic_match_is_rejected() {
-        assert!(!is_relevant(0.40, 0.10));
-        assert!(!is_relevant(0.43, 0.20));
-    }
-    #[test]
-    fn strong_semantic_or_exact_lexical_match_is_accepted() {
-        assert!(is_relevant(0.55, 0.10));
-        assert!(is_relevant(0.20, 0.60));
+    fn excerpts_are_bounded_and_prioritize_matching_sections() {
+        let conn = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        for (id, text) in [
+            ("profile", "用户喜欢画画"),
+            ("preferences", "不要叫我老板"),
+            ("plans", "准备日语考试\n五月旅行"),
+        ] {
+            memory_store::save(
+                &conn,
+                &memory_store::get(&conn, id).unwrap(),
+                text,
+                "manual",
+            )
+            .unwrap();
+        }
+        let excerpt = context(&conn, "日语进度怎么样？", 20);
+        assert!(excerpt.contains("日语考试"));
+        assert!(!excerpt.contains("五月旅行"));
+        assert!(excerpt.chars().count() <= 20);
+        assert_eq!(read_section(&conn, "plans", "五月").unwrap(), "五月旅行");
+        assert!(read_section(&conn, "../.env", "").is_err());
+        assert!(!context(&conn, "", 100).contains("日语考试"));
+        memory_store::save(
+            &conn,
+            &memory_store::get(&conn, "profile").unwrap(),
+            "API_KEY=private",
+            "manual",
+        )
+        .unwrap();
+        assert!(!context(&conn, "", 500).contains("private"));
+        assert!(!read_section(&conn, "profile", "")
+            .unwrap()
+            .contains("private"));
     }
 }

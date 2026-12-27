@@ -1,6 +1,6 @@
 [package]
 name = "roxydesktoppet"
-version = "0.1.3"
+version = "0.1.7"
 description = "A local-first Windows AI desktop companion"
 edition = "2021"
 rust-version = "1.80"
@@ -14,6 +14,10 @@ path = "src/main.rs"
 [lib]
 name = "roxydesktoppet_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# 仅手动验收时嵌入已构建的前端，普通测试无需 WebView 或 dist 目录。
+desktop-smoke = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -29,7 +33,6 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 rodio = "0.20"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-thiserror = "2"
 cpal = "0.16"
 voice_activity_detector = "0.2.1"
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
@@ -41,14 +44,21 @@ url = "2"
 rand = "0.9"
 # 日语学习模式：解析 data/wordgroups/*.xlsx 单词表
 calamine = "0.36"
-windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_Pipes"] }
 # 只读系统感知：硬件占用（sysinfo）+ SMTC 当前播放（windows/WinRT）
 sysinfo = "0.39"
 windows = { version = "0.62", features = ["Foundation", "Media_Control", "Win32_System_Com"] }
 rmcp = { version = "2.2.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
 
-[dev-dependencies]
+# 本地插件登记通过同目录临时文件原子替换，路径选择仅由设置窗口使用。
 tempfile = "3"
+rfd = { version = "0.16", default-features = false }
+# 仅验证设置页生成的固定大小 PNG 缩略图，复用桌面壳的解码依赖。
+png = "0.17"
+
+[dev-dependencies]
+# 在临时目录构造最小 xlsx，复用 calamine 已引入的 ZIP 实现。
+zip = { version = "8", default-features = false }
 
 # 生产崩溃定位：release 也生成调试符号，便于从 .dmp 反解出函数名/行号。
 # 不影响代码生成（opt-level 仍为 3），崩溃行为完全一致。

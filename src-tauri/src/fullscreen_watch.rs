@@ -26,7 +26,7 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
         match db {
             Some(state) => {
                 let conn = state.0.lock().await;
-                crate::db::get_settings(&conn, true)
+                crate::db::get_settings(&conn)
                     .map(|s| s.pet_show_on_fullscreen)
                     .unwrap_or(true)
             }
@@ -49,6 +49,7 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
     let fullscreen_here = foreground_fullscreen_on_monitor(pet_hwnd.0);
     if fullscreen_here && !hidden_by_us {
         HIDDEN_BY_FULLSCREEN.store(true, Ordering::SeqCst);
+        crate::action_book::close(app);
         let _ = pet.hide();
         log_info!("fullscreen watch: 检测到全屏应用，隐藏桌宠");
     } else if !fullscreen_here && hidden_by_us {

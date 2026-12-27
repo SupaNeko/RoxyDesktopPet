@@ -4,18 +4,17 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, Sender},
-        Mutex as StdMutex,
-        OnceLock,
+        Mutex as StdMutex, OnceLock,
     },
     thread,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MSG,
+    CallNextHookEx, GetMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WM_MOUSEMOVE,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 #[derive(Default)]
@@ -53,17 +52,25 @@ fn send_event(vk: u16, down: bool) {
 /// mouse_position 为鼠标事件的屏幕坐标；键盘事件为 None。
 fn send_event_at(vk: u16, down: bool, mouse_position: Option<(i32, i32)>) {
     // 过滤左右不分的通用修饰键，与绑定/捕获逻辑保持一致
-    if matches!(vk, 0x10 | 0x11 | 0x12) {
+    if matches!(vk, 0x10..=0x12) {
         return;
     }
     if let Some(sender) = HOOK_SENDER.get() {
-        let _ = sender.send(InputEvent { vk, down, mouse_position });
+        let _ = sender.send(InputEvent {
+            vk,
+            down,
+            mouse_position,
+        });
     }
 }
 
 fn send_mouse_move(x: i32, y: i32) {
     if let Some(sender) = HOOK_SENDER.get() {
-        let _ = sender.send(InputEvent { vk: 0, down: false, mouse_position: Some((x, y)) });
+        let _ = sender.send(InputEvent {
+            vk: 0,
+            down: false,
+            mouse_position: Some((x, y)),
+        });
     }
 }
 fn vk_label(vk: u16) -> String {
@@ -114,7 +121,7 @@ fn binding_payload(binding: &HashSet<u16>) -> CapturedBinding {
 
 fn legacy_token(token: &str) -> Option<u16> {
     if let Some(value) = token.strip_prefix("VK:") {
-        return value.parse().ok();
+        return value.parse().ok().filter(|vk| (1..=254).contains(vk));
     }
     match token {
         "K:F8" => Some(0x77),
@@ -135,6 +142,9 @@ pub fn set_binding(
         .iter()
         .filter_map(|token| legacy_token(token))
         .collect();
+    if !tokens.is_empty() && (binding.len() != tokens.len() || binding.len() > 12) {
+        return Err("快捷键包含无效或重复的按键，请重新录制".into());
+    }
     let payload = binding_payload(&binding);
     let mut inner = state.0.lock().map_err(|_| "全局输入状态不可用")?;
     inner.binding = binding;
@@ -145,6 +155,9 @@ pub fn set_binding(
 
 pub fn begin_capture(state: &GlobalInputState) -> Result<(), String> {
     let mut inner = state.0.lock().map_err(|_| "全局输入状态不可用")?;
+    if inner.triggered {
+        return Err("请先松开按住说话的按键".into());
+    }
     inner.capturing = true;
     inner.captured.clear();
     inner.triggered = false;
@@ -158,8 +171,7 @@ pub fn cancel_capture(state: &GlobalInputState) {
     }
 }
 
-/// 按需安装全局低级键盘/鼠标钩子。进程内只会真正安装一次；
-/// 只有在用户启用「按键说话」或「鼠标穿透」时才调用，避免无谓的全局钩子常驻。
+/// 在进程内只安装一次。鼠标移动用于透明区域命中测试，按键仅用于用户启用的快捷键。
 pub fn ensure_hooks() {
     if HOOKS_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
@@ -174,18 +186,9 @@ fn start_hook_thread() {
     thread::Builder::new()
         .name("roxy-input-hooks".into())
         .spawn(|| unsafe {
-            let keyboard = SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                Some(keyboard_hook),
-                std::ptr::null_mut(),
-                0,
-            );
-            let mouse = SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(mouse_hook),
-                std::ptr::null_mut(),
-                0,
-            );
+            let keyboard =
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), std::ptr::null_mut(), 0);
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), std::ptr::null_mut(), 0);
             if keyboard.is_null() || mouse.is_null() {
                 log_error!(
                     "全局输入钩子安装失败（keyboard={}, mouse={}），按键说话可能不可用",
@@ -236,7 +239,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             WM_MBUTTONUP => Some((0x04u16, false)),
             WM_XBUTTONDOWN | WM_XBUTTONUP => {
                 let xbutton = (info.mouseData >> 16) & 0xFFFF;
-                Some((if xbutton == 1 { 0x05u16 } else { 0x06u16 }, msg == WM_XBUTTONDOWN))
+                Some((
+                    if xbutton == 1 { 0x05u16 } else { 0x06u16 },
+                    msg == WM_XBUTTONDOWN,
+                ))
             }
             _ => None,
         };
@@ -261,6 +267,7 @@ pub fn start_listener(app: AppHandle) {
 }
 
 fn consume_events(app: AppHandle, rx: Receiver<InputEvent>) {
+    let keys = crate::voice_commands::start_key_worker(app.clone());
     let mut pressed: HashSet<u16> = HashSet::new();
     while let Ok(event) = rx.recv() {
         // vk == 0 是鼠标移动事件（见 send_mouse_move），只用于命中测试；
@@ -285,9 +292,9 @@ fn consume_events(app: AppHandle, rx: Receiver<InputEvent>) {
             && app
                 .state::<crate::pet_interaction::PetInteractionState>()
                 .enabled()
-            && event.mouse_position.is_some_and(|(x, y)| {
-                crate::native_hit_test::screen_point_hits_pet(&app, x, y)
-            })
+            && event
+                .mouse_position
+                .is_some_and(|(x, y)| crate::native_hit_test::screen_point_hits_pet(&app, x, y))
         {
             let menu_app = app.clone();
             let _ = app.run_on_main_thread(move || {
@@ -309,9 +316,9 @@ fn consume_events(app: AppHandle, rx: Receiver<InputEvent>) {
                     preview = Some(binding_payload(&inner.captured));
                 }
                 if !inner.captured.is_empty() && pressed.is_empty() {
-                    inner.binding = std::mem::take(&mut inner.captured);
+                    let captured = std::mem::take(&mut inner.captured);
                     inner.capturing = false;
-                    completed = Some(binding_payload(&inner.binding));
+                    completed = Some(binding_payload(&captured));
                 }
             } else {
                 if event.down
@@ -330,49 +337,33 @@ fn consume_events(app: AppHandle, rx: Receiver<InputEvent>) {
         }
 
         if let Some(payload) = preview {
-            let _ = app.emit("shortcut-capture-preview", payload);
+            let _ = app.emit_to("settings", "shortcut-capture-preview", payload);
         }
         if let Some(payload) = completed {
-            let _ = app.emit("shortcut-captured", payload);
+            let _ = app.emit_to("settings", "shortcut-captured", payload);
         }
-        if start_recording {
-            let _ = app.emit(
-                "voice-status",
-                crate::audio::VoiceStatus {
-                    state: "speaking".into(),
-                    detail: Some("检测到按键，正在打开麦克风…".into()),
-                    duration_ms: None,
-                },
-            );
-            let task_app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = crate::commands::begin_push_to_talk(task_app.clone()).await {
-                    let _ = task_app.emit(
-                        "voice-status",
-                        crate::audio::VoiceStatus {
-                            state: "error".into(),
-                            detail: Some(error),
-                            duration_ms: None,
-                        },
-                    );
-                }
-            });
-        }
-        if stop_recording {
-            let task_app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = crate::commands::end_push_to_talk(task_app.clone()).await {
-                    let _ = task_app.emit(
-                        "voice-status",
-                        crate::audio::VoiceStatus {
-                            state: "error".into(),
-                            detail: Some(error),
-                            duration_ms: None,
-                        },
-                    );
-                }
-            });
+        if (start_recording || stop_recording) && keys.send(start_recording).is_err() {
+            log_warn!("语音输入队列已关闭");
         }
     }
     log_warn!("全局输入事件循环退出");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shortcut_rejects_partial_or_invalid_bindings() {
+        let state = GlobalInputState::default();
+        assert_eq!(
+            set_binding(&state, vec!["K:F8".into()]).unwrap().label,
+            "F8"
+        );
+        for key in ["VK:0", "VK:1000", "VK:119", "bad"] {
+            assert!(set_binding(&state, vec!["VK:119".into(), key.into()]).is_err());
+        }
+        begin_capture(&state).unwrap();
+        cancel_capture(&state);
+        assert_eq!(state.0.lock().unwrap().binding, HashSet::from([119]));
+    }
 }

@@ -1,4 +1,4 @@
-//! 联网搜索：为旁路任务代理（subagent）提供内置的 web_search 工具。
+//! 联网搜索：为后台任务代理提供内置的 web_search 工具。
 //!
 //! 接入新服务商只需在 SearchProvider 增加变体并实现其请求/解析；
 //! 后续链路统一走 web_search()，配置层以外无差异。
@@ -32,7 +32,7 @@ impl SearchProvider {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SearchConfig {
     pub provider: SearchProvider,
     pub api_key: String,
@@ -41,7 +41,7 @@ pub struct SearchConfig {
 
 impl SearchConfig {
     /// 从应用设置构造；未启用或缺少 API Key 时返回 None。
-    /// 主会话与 subagent 都用它判断当前是否具备联网能力。
+    /// 主会话与 后台代理 都用它判断当前是否具备联网能力。
     pub fn from_settings(settings: &AppSettings) -> Option<Self> {
         let provider = SearchProvider::from_str(&settings.search_provider)?;
         let api_key = settings.search_api_key.trim().to_string();
@@ -62,7 +62,7 @@ impl SearchConfig {
     }
 }
 
-/// subagent 工具循环中注入的 web_search 工具 schema（OpenAI tools 格式）。
+/// 后台代理 工具循环中注入的 web_search 工具 schema（OpenAI tools 格式）。
 pub fn web_search_tool_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
@@ -98,6 +98,9 @@ pub async fn web_search(
     if query.is_empty() {
         return Err("搜索关键词不能为空".into());
     }
+    if query.chars().count() > 500 || crate::memory_store::sensitive(query) {
+        return Err("搜索词过长或可能包含敏感信息，请精简后重试".into());
+    }
     let items = match config.provider {
         SearchProvider::Bocha => bocha_search(client, config, query).await?,
         SearchProvider::Tavily => tavily_search(client, config, query).await?,
@@ -117,19 +120,11 @@ async fn post_search(
         .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .send()
         .await
-        .map_err(|e| format!("搜索请求失败：{e}"))?;
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("读取搜索响应失败：{e}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "搜索服务返回 {status}：{}",
-            text.chars().take(200).collect::<String>()
-        ));
+        .map_err(|_| "搜索请求失败，请检查地址和网络")?;
+    if !response.status().is_success() {
+        return Err(format!("搜索服务返回 HTTP {}", response.status().as_u16()));
     }
-    serde_json::from_str(&text).map_err(|e| format!("解析搜索响应失败：{e}"))
+    response.json().await.map_err(|_| "解析搜索响应失败".into())
 }
 
 async fn bocha_search(
@@ -263,9 +258,12 @@ mod tests {
         let config = SearchConfig::from_settings(&settings_with("bocha", "k", "")).unwrap();
         assert_eq!(config.provider, SearchProvider::Bocha);
         assert_eq!(config.base_url, "https://api.bochaai.com/v1/web-search");
-        let config =
-            SearchConfig::from_settings(&settings_with("tavily", "k", " https://proxy.example.com/ "))
-                .unwrap();
+        let config = SearchConfig::from_settings(&settings_with(
+            "tavily",
+            "k",
+            " https://proxy.example.com/ ",
+        ))
+        .unwrap();
         assert_eq!(config.base_url, "https://proxy.example.com");
     }
 

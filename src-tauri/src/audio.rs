@@ -18,35 +18,43 @@ const PRE_ROLL_FRAMES: usize = 10; // 320 ms
 const START_FRAMES: usize = 6; // 192 ms
 const END_FRAMES: usize = 29; // 928 ms
 const MIN_SPEECH_FRAMES: usize = 13; // 416 ms
-const MAX_FRAMES: usize = 938; // about 30 s
+const MAX_FRAMES: usize = 938; // 约 30 秒
 const START_THRESHOLD: f32 = 0.62;
 const KEEP_THRESHOLD: f32 = 0.42;
 
+const PUSH_MAX_SAMPLES: usize = TARGET_RATE as usize * 60;
+
+#[derive(Default)]
 pub struct VoiceState {
-    pub active: Arc<AtomicBool>,
-    pub stream: Mutex<Option<cpal::Stream>>,
-    pub completed: Arc<StdMutex<VecDeque<Utterance>>>,
-    pub push_samples: Arc<StdMutex<Vec<i16>>>,
+    /// 快捷键和命令统一经此锁切换输入方式，不在识别或模型请求期间持有。
+    pub(crate) control: Mutex<()>,
+    capture: Mutex<Option<Capture>>,
+    processing: Arc<AtomicBool>,
 }
 
-impl Default for VoiceState {
-    fn default() -> Self {
-        Self {
-            active: Arc::new(AtomicBool::new(false)),
-            stream: Mutex::new(None),
-            completed: Arc::new(StdMutex::new(VecDeque::new())),
-            push_samples: Arc::new(StdMutex::new(Vec::new())),
-        }
+type PushSamples = Arc<StdMutex<Vec<i16>>>;
+
+/// 每次录音独享活动标记。旧流的错误和工作线程退出不会停止新流。
+struct Capture {
+    live: Arc<AtomicBool>,
+    push: Option<PushSamples>,
+    _stream: cpal::Stream,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
     }
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // consumed by the ASR provider in the next integration step
-pub struct Utterance {
-    pub id: String,
-    pub samples: Vec<i16>,
-    pub sample_rate: u32,
-    pub forced_end: bool,
+impl VoiceState {
+    pub async fn active(&self) -> bool {
+        self.capture
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.live.load(Ordering::Acquire))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,7 +101,7 @@ impl Segmenter {
             if self.pre_roll.len() == PRE_ROLL_FRAMES {
                 self.pre_roll.pop_front();
             }
-            self.pre_roll.push_back(frame.clone());
+            self.pre_roll.push_back(frame);
             self.start_count = if probability >= START_THRESHOLD {
                 self.start_count + 1
             } else {
@@ -131,7 +139,7 @@ impl Segmenter {
     }
 }
 
-fn emit(app: &AppHandle, state: &str, detail: Option<String>, duration_ms: Option<u64>) {
+pub(crate) fn emit(app: &AppHandle, state: &str, detail: Option<String>, duration_ms: Option<u64>) {
     let _ = app.emit(
         "voice-status",
         VoiceStatus {
@@ -142,238 +150,97 @@ fn emit(app: &AppHandle, state: &str, detail: Option<String>, duration_ms: Optio
     );
 }
 
-pub async fn start(
-    app: AppHandle,
-    state: &VoiceState,
-    selected_device_name: Option<&str>,
-    asr_credentials: crate::asr::XfyunCredentials,
-) -> Result<(), String> {
-    if state.active.load(Ordering::SeqCst) {
-        return Ok(());
+/// 保留跨回调的采样相位，麦克风采样率低于目标时也保持录音时长正确。
+struct Resampler {
+    rate: u64,
+    phase: u64,
+}
+impl Resampler {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate: u64::from(rate.max(1)),
+            phase: 0,
+        }
     }
+    fn append(&mut self, chunk: &[f32], output: &mut Vec<i16>, limit: usize) {
+        for &sample in chunk {
+            if output.len() >= limit {
+                return;
+            }
+            self.phase += u64::from(TARGET_RATE);
+            while self.phase >= self.rate && output.len() < limit {
+                self.phase -= self.rate;
+                output.push((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+            }
+        }
+    }
+}
+
+fn open_device(
+    selected: Option<&str>,
+) -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
     let host = cpal::default_host();
-    let device = if let Some(selected) = selected_device_name.filter(|name| !name.trim().is_empty())
-    {
+    let device = if let Some(name) = selected.filter(|name| !name.trim().is_empty()) {
         host.input_devices()
             .map_err(|e| format!("无法枚举麦克风：{e}"))?
-            .find(|device| device.name().ok().as_deref() == Some(selected))
-            .ok_or_else(|| format!("已选择的麦克风不存在或已断开：{selected}"))?
+            .find(|device| device.name().ok().as_deref() == Some(name))
+            .ok_or("已选择的麦克风不存在或已断开")?
     } else {
-        // 未手动选择时跟随系统默认输入设备。
-        host.default_input_device()
-            .ok_or_else(|| "找不到可用的麦克风（系统默认输入设备缺失）".to_string())?
+        host.default_input_device().ok_or("找不到系统默认麦克风")?
     };
-    let device_name = device.name().unwrap_or_else(|_| "默认麦克风".into());
     let config = device
         .default_input_config()
         .map_err(|e| format!("无法读取麦克风配置：{e}"))?;
-    log_info!(
-        "audio::start: device={device_name}, rate={}, channels={}",
-        config.sample_rate().0,
-        config.channels()
-    );
-    let source_rate = config.sample_rate().0;
-    let device_name_log = device_name.clone();
-    let channels = config.channels() as usize;
-    if state.active.swap(true, Ordering::SeqCst) {
-        return Ok(());
+    if config.channels() == 0 || config.sample_rate().0 == 0 {
+        return Err("麦克风采样率或声道数无效".into());
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
-    state.active.store(true, Ordering::SeqCst);
-    let active = state.active.clone();
-    let completed = state.completed.clone();
-    let worker_app = app.clone();
-    let processing = Arc::new(AtomicBool::new(false));
-    thread::Builder::new()
-        .name("roxydesktoppet-vad".into())
-        .spawn(move || {
-            let mut vad = match VoiceActivityDetector::builder()
-                .sample_rate(TARGET_RATE as i64)
-                .chunk_size(FRAME_SIZE)
-                .build()
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    active.store(false, Ordering::SeqCst);
-                    log_error!("Silero VAD 初始化失败：{e}");
-                    emit(
-                        &worker_app,
-                        "error",
-                        Some(format!("Silero VAD 初始化失败：{e}")),
-                        None,
-                    );
-                    return;
-                }
-            };
-            let mut segmenter = Segmenter::new();
-            let mut pending = Vec::<i16>::new();
-            let mut phase = 0u64;
-            emit(&worker_app, "listening", Some(device_name), None);
-            while active.load(Ordering::SeqCst) {
-                let chunk = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                    Ok(c) => c,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => break,
-                };
-                for sample in chunk {
-                    phase += TARGET_RATE as u64;
-                    if phase >= source_rate as u64 {
-                        phase -= source_rate as u64;
-                        pending.push((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
-                    }
-                }
-                while pending.len() >= FRAME_SIZE {
-                    let frame: Vec<i16> = pending.drain(..FRAME_SIZE).collect();
-                    let probability = vad.predict(frame.clone());
-                    if let Some((samples, forced)) = segmenter.push(frame, probability) {
-                        let duration_ms = samples.len() as u64 * 1000 / TARGET_RATE as u64;
-                        let utterance = Utterance {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            samples,
-                            sample_rate: TARGET_RATE,
-                            forced_end: forced,
-                        };
-                        if let Ok(mut queue) = completed.lock() {
-                            queue.push_back(utterance.clone());
-                            while queue.len() > 3 {
-                                queue.pop_front();
-                            }
-                        }
-                        emit(
-                            &worker_app,
-                            "recognizing",
-                            Some("正在识别语音…".into()),
-                            Some(duration_ms),
-                        );
-                        if processing
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_err()
-                        {
-                            emit(
-                                &worker_app,
-                                "error",
-                                Some("上一句仍在处理中，请稍后再说".into()),
-                                None,
-                            );
-                            continue;
-                        }
-                        let task_app = worker_app.clone();
-                        let task_active = active.clone();
-                        let task_processing = processing.clone();
-                        let task_credentials = asr_credentials.clone();
-                        tauri::async_runtime::spawn(async move {
-                            match crate::asr::transcribe(utterance.samples, task_credentials).await
-                            {
-                                Ok(text) => {
-                                    let _ = task_app.emit("voice-transcript", &text);
-                                    emit(
-                                        &task_app,
-                                        "thinking",
-                                        Some(text.clone()),
-                                        Some(duration_ms),
-                                    );
-                                    match crate::commands::process_voice_text(
-                                        task_app.clone(),
-                                        text,
-                                    )
-                                    .await
-                                    {
-                                        Ok(message) => {
-                                            let _ = task_app.emit("assistant-message", message);
-                                        }
-                                        Err(error) => emit(&task_app, "error", Some(error), None),
-                                    }
-                                }
-                                Err(error) => {
-                                    emit(&task_app, "error", Some(error), Some(duration_ms))
-                                }
-                            }
-                            task_processing.store(false, Ordering::SeqCst);
-                            if task_active.load(Ordering::SeqCst) {
-                                emit(&task_app, "listening", Some("等待下一句话".into()), None);
-                            }
-                        });
-                    } else if segmenter.speaking {
-                        emit(&worker_app, "speaking", None, None);
-                    }
-                }
-            }
-            emit(&worker_app, "disabled", None, None);
-        })
-        .map_err(|e| format!("无法启动 VAD 线程：{e}"))?;
+    Ok((device, config))
+}
 
-    let stream_config: cpal::StreamConfig = config.clone().into();
+fn start_stream(
+    app: AppHandle,
+    device: cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    mut accept: impl FnMut(Vec<f32>) + Send + 'static,
+    live: Arc<AtomicBool>,
+    push: Option<PushSamples>,
+) -> Result<Capture, String> {
+    let channels = config.channels() as usize;
+    let stream_config = config.config();
+    let alive = live.clone();
+    let error = move |e| {
+        if alive.swap(false, Ordering::AcqRel) {
+            emit(&app, "error", Some(format!("麦克风流错误：{e}")), None);
+        }
+    };
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            let sender = tx.clone();
-            let err_app = app.clone();
-            let err_active = state.active.clone();
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[f32], _| {
-                    let _ = sender.try_send(to_mono_f32(data, channels));
-                },
-                move |e| {
-                    err_active.store(false, Ordering::SeqCst);
-                    log_error!("麦克风流错误：{e}");
-                    emit(&err_app, "error", Some(format!("麦克风流错误：{e}")), None);
-                },
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let sender = tx.clone();
-            let err_app = app.clone();
-            let err_active = state.active.clone();
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _| {
-                    let _ = sender.try_send(to_mono_i16(data, channels));
-                },
-                move |e| {
-                    err_active.store(false, Ordering::SeqCst);
-                    log_error!("麦克风流错误：{e}");
-                    emit(&err_app, "error", Some(format!("麦克风流错误：{e}")), None);
-                },
-                None,
-            )
-        }
-        cpal::SampleFormat::U16 => {
-            let sender = tx.clone();
-            let err_app = app.clone();
-            let err_active = state.active.clone();
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[u16], _| {
-                    let _ = sender.try_send(to_mono_u16(data, channels));
-                },
-                move |e| {
-                    err_active.store(false, Ordering::SeqCst);
-                    log_error!("麦克风流错误：{e}");
-                    emit(&err_app, "error", Some(format!("麦克风流错误：{e}")), None);
-                },
-                None,
-            )
-        }
-        _ => {
-            state.active.store(false, Ordering::SeqCst);
-            return Err(format!(
-                "当前麦克风格式 {:?} 尚不支持，请在 Windows 声音设置中选择浮点格式设备",
-                config.sample_format()
-            ));
-        }
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &stream_config,
+            move |data: &[f32], _| accept(to_mono_f32(data, channels)),
+            error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &stream_config,
+            move |data: &[i16], _| accept(to_mono_i16(data, channels)),
+            error,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &stream_config,
+            move |data: &[u16], _| accept(to_mono_u16(data, channels)),
+            error,
+            None,
+        ),
+        format => return Err(format!("当前麦克风格式 {format:?} 尚不支持")),
     }
-    .map_err(|e| {
-        state.active.store(false, Ordering::SeqCst);
-        format!("无法打开麦克风：{e}")
-    })?;
-    stream.play().map_err(|e| {
-        state.active.store(false, Ordering::SeqCst);
-        format!("无法启动麦克风：{e}")
-    })?;
-    *state.stream.lock().await = Some(stream);
-    log_info!("audio::start: microphone stream started ({device_name_log})");
-    Ok(())
+    .map_err(|e| format!("无法打开麦克风：{e}"))?;
+    stream.play().map_err(|e| format!("无法启动麦克风：{e}"))?;
+    Ok(Capture {
+        live,
+        push,
+        _stream: stream,
+    })
 }
 
 fn to_mono_f32(data: &[f32], channels: usize) -> Vec<f32> {
@@ -381,7 +248,7 @@ fn to_mono_f32(data: &[f32], channels: usize) -> Vec<f32> {
         return data.to_vec();
     }
     data.chunks(channels)
-        .map(|f| f.iter().sum::<f32>() / channels as f32)
+        .map(|f| f.iter().sum::<f32>() / f.len() as f32)
         .collect()
 }
 fn to_mono_i16(data: &[i16], channels: usize) -> Vec<f32> {
@@ -400,94 +267,212 @@ fn to_mono_u16(data: &[u16], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+struct Processing(Arc<AtomicBool>);
+impl Processing {
+    fn begin(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(Self(flag.clone()))
+    }
+}
+impl Drop for Processing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn recognize(
+    app: AppHandle,
+    samples: Vec<i16>,
+    credentials: crate::asr::XfyunCredentials,
+    processing: &Arc<AtomicBool>,
+    continuous: Option<Arc<AtomicBool>>,
+) {
+    let Some(guard) = Processing::begin(processing) else {
+        // 持续监听时避免把合成语音再次当作输入。
+        return;
+    };
+    let duration_ms = samples.len() as u64 * 1000 / TARGET_RATE as u64;
+    emit(
+        &app,
+        "recognizing",
+        Some("正在识别语音…".into()),
+        Some(duration_ms),
+    );
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        let result = crate::asr::transcribe(samples, credentials).await;
+        // 关闭持续监听后未完成的听写不再进入主会话。
+        if continuous
+            .as_ref()
+            .is_some_and(|live| !live.load(Ordering::Acquire))
+        {
+            return;
+        }
+        let reply = match result {
+            Ok(text) => {
+                let _ = app.emit_to("pet", "voice-transcript", ());
+                emit(&app, "thinking", Some("正在回复".into()), Some(duration_ms));
+                crate::conversation::process_voice_text(app.clone(), text).await
+            }
+            Err(e) => Err(e),
+        };
+        match reply {
+            Ok(message) => {
+                let _ = app.emit("assistant-message", message);
+            }
+            Err(error) => emit(&app, "error", Some(error), Some(duration_ms)),
+        }
+        match continuous {
+            Some(live) if live.load(Ordering::Acquire) => {
+                emit(&app, "listening", Some("等待下一句话".into()), None)
+            }
+            None => emit(&app, "disabled", None, None),
+            _ => {}
+        }
+    });
+}
+
+pub async fn start(
+    app: AppHandle,
+    state: &VoiceState,
+    selected: Option<&str>,
+    credentials: crate::asr::XfyunCredentials,
+) -> Result<(), String> {
+    let mut capture = state.capture.lock().await;
+    if capture
+        .as_ref()
+        .is_some_and(|c| c.live.load(Ordering::Acquire) && c.push.is_none())
+    {
+        return Ok(());
+    }
+    *capture = None;
+    let (device, config) = open_device(selected)?;
+    let device_name = device.name().unwrap_or_else(|_| "默认麦克风".into());
+    let mut sampler = Resampler::new(config.sample_rate().0);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
+    let (ready, initialized) = tokio::sync::oneshot::channel();
+    let live = Arc::new(AtomicBool::new(true));
+    let active = live.clone();
+    let processing = state.processing.clone();
+    let worker_app = app.clone();
+    thread::Builder::new()
+        .name("roxydesktoppet-vad".into())
+        .spawn(move || {
+            let mut vad = match VoiceActivityDetector::builder()
+                .sample_rate(TARGET_RATE as i64)
+                .chunk_size(FRAME_SIZE)
+                .build()
+            {
+                Ok(vad) => vad,
+                Err(e) => {
+                    let _ = ready.send(Err(format!("语音活动检测初始化失败：{e}")));
+                    return;
+                }
+            };
+            if ready.send(Ok(())).is_err() {
+                return;
+            }
+            let mut segmenter = Segmenter::new();
+            let mut pending = Vec::with_capacity(FRAME_SIZE * 2);
+            while let Ok(chunk) = rx.recv() {
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                if processing.load(Ordering::Acquire) {
+                    continue;
+                }
+                sampler.append(&chunk, &mut pending, usize::MAX);
+                let consumed = pending.len() / FRAME_SIZE * FRAME_SIZE;
+                for frame in pending[..consumed].chunks_exact(FRAME_SIZE) {
+                    let frame = frame.to_vec();
+                    let probability = vad.predict(frame.clone());
+                    let was_speaking = segmenter.speaking;
+                    if let Some((samples, _)) = segmenter.push(frame, probability) {
+                        if active.load(Ordering::Acquire) {
+                            recognize(
+                                worker_app.clone(),
+                                samples,
+                                credentials.clone(),
+                                &processing,
+                                Some(active.clone()),
+                            );
+                        }
+                        break;
+                    }
+                    if segmenter.speaking != was_speaking && active.load(Ordering::Acquire) {
+                        emit(
+                            &worker_app,
+                            if segmenter.speaking {
+                                "speaking"
+                            } else {
+                                "listening"
+                            },
+                            None,
+                            None,
+                        );
+                    }
+                }
+                pending.drain(..consumed);
+            }
+        })
+        .map_err(|e| format!("无法启动语音检测线程：{e}"))?;
+    initialized.await.map_err(|_| "语音活动检测初始化中断")??;
+    let stream = start_stream(
+        app.clone(),
+        device,
+        config,
+        move |mono| {
+            let _ = tx.try_send(mono);
+        },
+        live,
+        None,
+    )?;
+    *capture = Some(stream);
+    emit(&app, "listening", Some(device_name), None);
+    Ok(())
+}
+
 pub async fn start_push_to_talk(
     app: AppHandle,
     state: &VoiceState,
-    selected_device_name: Option<&str>,
+    selected: Option<&str>,
 ) -> Result<(), String> {
-    let host = cpal::default_host();
-    let selected = selected_device_name.filter(|name| !name.trim().is_empty());
-    let device = if let Some(selected) = selected {
-        host.input_devices()
-            .map_err(|e| format!("无法枚举麦克风：{e}"))?
-            .find(|device| device.name().ok().as_deref() == Some(selected))
-            .ok_or_else(|| format!("已选择的麦克风不存在或已断开：{selected}"))?
-    } else {
-        // 未手动选择时跟随系统默认输入设备。
-        host.default_input_device()
-            .ok_or_else(|| "找不到可用的麦克风（系统默认输入设备缺失）".to_string())?
-    };
-    let config = device
-        .default_input_config()
-        .map_err(|e| format!("无法读取麦克风配置：{e}"))?;
-    let source_rate = config.sample_rate().0;
-    let channels = config.channels() as usize;
-    if state.active.swap(true, Ordering::SeqCst) {
+    let mut capture = state.capture.lock().await;
+    if capture
+        .as_ref()
+        .is_some_and(|c| c.live.load(Ordering::Acquire))
+    {
         return Ok(());
     }
-    if let Ok(mut samples) = state.push_samples.lock() {
-        samples.clear();
+    *capture = None;
+    if state.processing.load(Ordering::Acquire) {
+        return Err("上一句话还在处理，请稍后再说".into());
     }
-    let stream_config: cpal::StreamConfig = config.clone().into();
-    let build = |samples: Arc<StdMutex<Vec<i16>>>, mut phase: u64| {
-        move |mono: Vec<f32>| {
-            if let Ok(mut output) = samples.lock() {
-                for sample in mono {
-                    phase += TARGET_RATE as u64;
-                    if phase >= source_rate as u64 {
-                        phase -= source_rate as u64;
-                        output.push((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
-                    }
-                }
+    let (device, config) = open_device(selected)?;
+    let mut sampler = Resampler::new(config.sample_rate().0);
+    let samples = Arc::new(StdMutex::new(Vec::new()));
+    let buffer = samples.clone();
+    let live = Arc::new(AtomicBool::new(true));
+    let stream = start_stream(
+        app.clone(),
+        device,
+        config,
+        move |mono| {
+            if let Ok(mut output) = buffer.lock() {
+                sampler.append(&mono, &mut output, PUSH_MAX_SAMPLES);
             }
-        }
-    };
-    let err_app = app.clone();
-    let err_active = state.active.clone();
-    let error = move |e| {
-        err_active.store(false, Ordering::SeqCst);
-        emit(&err_app, "error", Some(format!("麦克风流错误：{e}")), None);
-    };
-    let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            let mut append = build(state.push_samples.clone(), 0);
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[f32], _| append(to_mono_f32(data, channels)),
-                error,
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let mut append = build(state.push_samples.clone(), 0);
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _| append(to_mono_i16(data, channels)),
-                error,
-                None,
-            )
-        }
-        cpal::SampleFormat::U16 => {
-            let mut append = build(state.push_samples.clone(), 0);
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[u16], _| append(to_mono_u16(data, channels)),
-                error,
-                None,
-            )
-        }
-        _ => {
-            state.active.store(false, Ordering::SeqCst);
-            return Err(format!(
-                "当前麦克风格式 {:?} 尚不支持",
-                config.sample_format()
-            ));
-        }
-    }
-    .map_err(|e| format!("无法打开麦克风：{e}"))?;
-    stream.play().map_err(|e| format!("无法启动麦克风：{e}"))?;
-    *state.stream.lock().await = Some(stream);
-    emit(&app, "speaking", Some("按键录音中".into()), None);
+        },
+        live,
+        Some(samples),
+    )?;
+    *capture = Some(stream);
+    emit(
+        &app,
+        "speaking",
+        Some("按键录音中，最多保留前 60 秒".into()),
+        None,
+    );
     Ok(())
 }
 
@@ -496,43 +481,40 @@ pub async fn finish_push_to_talk(
     state: &VoiceState,
     credentials: crate::asr::XfyunCredentials,
 ) -> Result<(), String> {
-    if !state.active.swap(false, Ordering::SeqCst) {
-        return Ok(());
-    }
-    *state.stream.lock().await = None;
-    let samples = state
-        .push_samples
+    let samples = {
+        let mut capture = state.capture.lock().await;
+        let Some(samples) = capture.as_mut().and_then(|c| c.push.take()) else {
+            return Ok(());
+        };
+        // 先关流再取出最后一块样本，任何错误都不能留下活动的麦克风。
+        let live = capture
+            .as_ref()
+            .is_some_and(|c| c.live.load(Ordering::Acquire));
+        *capture = None;
+        if !live {
+            return Ok(());
+        }
+        samples
+    };
+    let samples = samples
         .lock()
-        .map(|mut samples| std::mem::take(&mut *samples))
+        .map(|mut values| std::mem::take(&mut *values))
         .map_err(|_| "无法读取按键录音")?;
-    let duration_ms = samples.len() as u64 * 1000 / TARGET_RATE as u64;
-    if duration_ms < 200 {
-        emit(
-            &app,
-            "disabled",
-            Some("录音时间太短".into()),
-            Some(duration_ms),
-        );
+    if samples.len() < TARGET_RATE as usize / 5 {
+        emit(&app, "disabled", Some("录音时间太短".into()), None);
         return Ok(());
     }
-    emit(
-        &app,
-        "recognizing",
-        Some("正在识别完整录音…".into()),
-        Some(duration_ms),
-    );
-    let text = crate::asr::transcribe(samples, credentials).await?;
-    let _ = app.emit("voice-transcript", &text);
-    emit(&app, "thinking", Some(text.clone()), Some(duration_ms));
-    let message = crate::commands::process_voice_text(app.clone(), text).await?;
-    let _ = app.emit("assistant-message", message);
-    emit(&app, "disabled", None, None);
+    if !credentials.is_complete() {
+        return Err("语音识别凭据不完整".into());
+    }
+    recognize(app, samples, credentials, &state.processing, None);
     Ok(())
 }
-pub async fn stop(state: &VoiceState) {
-    log_info!("audio::stop called");
-    state.active.store(false, Ordering::SeqCst);
-    *state.stream.lock().await = None;
+
+pub async fn stop(app: &AppHandle, state: &VoiceState) {
+    if state.capture.lock().await.take().is_some() {
+        emit(app, "disabled", None, None);
+    }
 }
 
 #[cfg(test)]
@@ -544,7 +526,7 @@ mod tests {
             .sample_rate(TARGET_RATE as i64)
             .chunk_size(FRAME_SIZE)
             .build()
-            .expect("Silero VAD should initialize");
+            .expect("Silero VAD 初始化失败");
     }
     #[test]
     fn short_noise_is_discarded() {
@@ -567,5 +549,34 @@ mod tests {
             out = s.push(vec![0; FRAME_SIZE], 0.0).or(out);
         }
         assert!(out.is_some());
+    }
+
+    #[test]
+    fn resampling_preserves_time_across_callbacks_and_caps_push_buffer() {
+        let mut sampler = Resampler::new(48_000);
+        let mut samples = vec![];
+        sampler.append(&[0.5; 4], &mut samples, 4);
+        sampler.append(&[1.0; 5], &mut samples, 4);
+        assert_eq!(samples.len(), 3);
+        sampler.append(&[1.0; 100], &mut samples, 4);
+        assert_eq!(samples.len(), 4);
+        let mut low = Resampler::new(8_000);
+        let mut output = vec![];
+        low.append(&[-2.0, 2.0], &mut output, 10);
+        assert_eq!(output, [-32767, -32767, 32767, 32767]);
+    }
+    #[test]
+    fn processing_releases_on_early_return() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let first = Processing::begin(&flag).unwrap();
+        assert!(Processing::begin(&flag).is_none());
+        drop(first);
+        assert!(Processing::begin(&flag).is_some());
+    }
+    #[test]
+    fn channel_folding_handles_incomplete_frames() {
+        assert_eq!(to_mono_f32(&[1.0, -1.0, 0.25], 2), [0.0, 0.25]);
+        assert_eq!(to_mono_i16(&[i16::MAX, 0], 2), [0.5]);
+        assert_eq!(to_mono_u16(&[u16::MAX, 0], 2), [0.0]);
     }
 }

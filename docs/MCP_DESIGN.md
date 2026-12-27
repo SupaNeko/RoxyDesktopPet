@@ -1,120 +1,53 @@
-# MCP 接入设计
+# MCP 服务与后台任务
 
-本文档描述洛琪希桌宠的 MCP（Model Context Protocol）接入架构：服务器管理、
-工具注入链路、生命周期规则与排错方法。实现参考官方 Rust SDK（`rmcp` crate）。
+模型上下文协议（MCP）由 Rust 端 `rmcp` 客户端接入。用户通过设置页添加自己信任的服务。服务配置、实时连接、模型能看到的能力和正在执行的任务分别管理。没有接入服务时，普通对话、文档和待办仍能独立工作。
 
-## 1. 总览
+## 谁能调用工具
 
-```
-设置页（MCP 服务 tab）
-   │  add/update/remove/set_enabled（Tauri commands）
-   ▼
-SQLite mcp_servers 表  ──►  McpState（src-tauri/src/mcp.rs）
-                               │  stdio：启动时拉起子进程；remote：启用即连接
-                               ▼
-                     available_tools()（仅 已启用 && 已连接）
-                               │
-        ┌──────────────────────┼───────────────────────────┐
-        ▼                      ▼                           ▼
-  待办审计循环            主聊天系统提示词              旁路任务代理
-  run_tool_audit         （能力清单 + 两种            agent.rs
-  （简单动作后台执行）     调用方式说明）              （复杂任务、需反馈）
-```
+- `intent.rs` 根据当前用户原话筛选范围。日常闲聊没有 MCP 能力摘要，也不会再发一次模型请求检查是否要调用工具。隔离学习、主动陪伴、记忆整理和编程通知均不能委派外部工具任务。学习整理和普通后台分析不使用外部工具。
+- `conversation.rs` 仅在请求外部能力时展示简短摘要，最多 24 条。明确要求联网时只考虑内置搜索，要求 MCP 时只考虑已连接的服务。一般实时查询可根据配置选择可用来源。仅询问电脑状态不应触发联网搜索。
+- 对应能力可用时，`reply_to_user` 才提供 `follow_up_task`。主会话先用中文回应，将任务和回复一同保存。追问进度时，本地读取同会话最近三条任务记录。
+- `agent.rs` 在后台使用原话、任务描述和相应工具定义执行，最多并行处理两个任务。工具循环默认 30 轮，可设置 1 至 100 轮，每轮最多 8 个调用。最后只允许作答。同一任务中相同参数的调用不重复执行。网页、工具描述和结果都按参考资料处理。
+- 结果消息 `agent_followup` 与任务完成状态在同一事务中保存，仍处于原会话时再推送给桌宠。失败时显示简短提示。用户可以在等待时继续聊天。
 
-关键原则：**只有已启用且已连接的服务器才会把工具注入 AI**；启用开关即时生效。
+“历史会话 → 后台任务”可查看最近 50 条任务和取消仍在运行的任务。队列共 8 个位置，所有类型共享两个并发位置。每个任务最多 300 秒，包含排队时间。取消后不再继续调用，已发出的外部请求仍可能生效。应用重启不重放中断任务。其他类型详见[开发指南](DEVELOPMENT.md)。
 
-## 2. 两类服务器与生命周期
+[本地插件](LOCAL_SCRIPT_PLUGINS.md)有单独的手动入口。它的登记表不参与 MCP 服务发现、工具摘要或模型请求。MCP 和后台任务不能登记或启动快捷动作，动作输出也不作为工具结果。两者都可能启动用户信任的外部程序，权限和生命周期各自管理。
 
-| 类型 | transport | 连接时机 | 运行期新增/修改 | 停用行为 |
-|------|-----------|----------|------------------|----------|
-| 本地命令 | `stdio` | 应用启动时拉起子进程 | 标记 `requires_restart`，重启后生效 | 进程保留，仅停止注入 |
-| 远程服务 | `remote`（Streamable HTTP） | 启用时立即连接（动态载入） | 立即按新配置重连 | 立即断开 |
+## 连接与配置
 
-- stdio 子进程带 `CREATE_NO_WINDOW`（不弹控制台）；连接句柄 cancel/drop 时子进程随之退出。
-- 应用退出（托盘「退出」）时 `mcp::shutdown` 断开全部连接。
-- 连接超时：stdio 30s、remote 15s；工具调用超时 120s，结果超过 4000 字符截断。
+| 传输 | 何时可用 | 变更与停用 |
+| --- | --- | --- |
+| 本地 `stdio` | 启动应用时拉起已启用的命令，握手限时 30 秒 | 新增或修改连接参数需重启。切换启用状态立即影响工具可见性，已有进程可保留到退出。 |
+| 远程 `remote` | 启用后立即连接 Streamable HTTP，握手限时 15 秒 | 修改目标后重新连接，停用后断开。 |
 
-## 3. 工具注入：两种触发方式
+`mcp.rs` 的连接登记表在锁内切换状态，网络请求、握手与断开在锁外进行。切换目标、删除和重连使旧连接版本失效。晚到的握手结果不得覆盖新状态。工具使用连接版本和序号区分同名项目，调用前重新确认服务仍启用、已连接且版本一致。单次调用默认超时 120 秒，可改为 1 至 3600 秒。后台最多载入 120 个 MCP 工具，每份结果最多取 4000 字符。
 
-MCP 工具以 `mcp__{server}__{tool}` 前缀名（清洗为 OpenAI 允许的字符，≤64）暴露，
-schema 原样透传。主聊天保持「一次必答」契约（强制 `reply_to_user`），工具循环只发生在两条旁路：
+`mcp_commands.rs` 提供 `list_mcp_servers`、`add_mcp_server`、`update_mcp_server`、`remove_mcp_server`、`set_mcp_server_enabled`、`list_mcp_server_tools`。设置页监听 `mcp-servers-changed`，显示连接中、已连接、已停用、需重启或连接失败。服务编辑、删除和开关独立生效。
 
-1. **简单任务、无需反馈**（如「帮我播放音乐」）
-   待办审计循环 `run_tool_audit` 的 tools 里追加 MCP 工具。审计系统提示词规定：
-   仅当请求是简单、可立即完成、不需要向用户汇报结果的动作时才直接调用；
-   不创建待办、不输出文字。
+## 表单与 JSON
 
-2. **复杂任务、需要反馈**（如「今天天气怎么样」）
-   - 主聊天正常先回复（如「我查一下，稍后告诉你」），同时在 `reply_to_user` 的
-     `follow_up_task` 字段填写委派任务；
-   - `process_message` 落一条 `agent_runs`（status=running）并 `agent::schedule`；
-   - 代理（`src-tauri/src/agent.rs`）带全部可用 MCP 工具跑工具循环，产出中文结论。
-     最大轮数由设置项 `agent_max_tool_rounds` 控制（默认 30，设置页「后台代理」可改）；
-     轮数耗尽后追加一条「不带工具」请求强制模型基于已获得的信息给出结论；
-     每次工具调用的结果截断 200 字记入日志便于排错；
-   - 结论落库（status=done）后，以 `agent_followup` 触发 `generate_scheduled_message`，
-     把「任务 + 结果」注入上下文，由主聊天转告用户（气泡 + 语音链路复用）；
-   - 近 3 条 `agent_runs` 摘要持续注入主聊天系统提示词，作为后续对话上下文。
-
-主聊天系统提示词在有可用 MCP 工具时动态追加「可用工具与任务委派」段落，
-明确上述两种方式的用法与边界（没有把握用到工具时不要委派）。
-
-### 内置联网搜索（web_search）
-
-除 MCP 工具外，subagent 还有一个内置 `web_search` 工具（`src-tauri/src/search.rs`）：
-
-- **配置**：设置页「联网搜索」选择服务商（博查 / Tavily）并填 API Key，可选自定义接口地址；
-  存于 `app_settings` 的 `search_provider` / `search_api_key` / `search_base_url` 三列。
-- **Provider 抽象**：新增服务商只需在 `SearchProvider` 加变体并实现其请求/解析，
-  后续链路统一走 `web_search()`（配置层以外无差异）；结果统一截断到 3000 字。
-- **仅 subagent 可用**：`web_search` 只注入 agent.rs 的工具循环，不进入主聊天和审计链路。
-  配置后「可用工具与任务委派」段落会列出 web_search，主聊天据此委派联网任务；
-  未配置时系统提示词追加「联网能力」段落，要求模型对时效性信息明确表明不知道、不编造。
-- 委派门槛：`follow_up_task` 在「无 MCP 工具且未配置搜索」时被忽略并记日志。
-
-## 4. 数据表
-
-```sql
-mcp_servers(id, name UNIQUE, transport('stdio'|'remote'),
-            command, args, env, url, headers, timeout_seconds, enabled, created_at, updated_at)
-agent_runs(id, task, status('running'|'done'|'error'), summary, created_at, finished_at)
-```
-
-- `args`：空格分隔，或 JSON 数组（保留含空格参数）；`env` / `headers`：每行一条 `KEY=VALUE`（本地存储，与 ASR Key 同等处理）。
-- `headers`：远程 MCP 的自定义请求头（如 `X-Caiyun-API-Key=…`），随每次请求发送。
-- `timeout_seconds`：单次工具调用超时（1~3600 秒，默认 120），随配置更新即时生效；JSON 导入可用 `timeout` 字段指定。
-- 名称唯一，重名报错「已存在同名 MCP 服务器」。
-
-### JSON 导入
-
-表单与 JSON 两种配置方式等价。JSON 模式接受裸服务器对象或标准 `mcpServers` 包装（取第一个条目，键作默认名称）：
+支持单个对象或含一个服务的 `mcpServers` 对象，名称来自 `name` 或包装键。`url` 和 `command` 二选一。参数用字符串数组保留空格和路径。表单中的环境变量和请求头按行填写 `KEY=VALUE`，只分隔第一个等号。以下地址仅为示例。
 
 ```json
-{ "url": "https://mcp-weather.caiyunapp.com/mcp", "headers": { "X-Caiyun-API-Key": "YOUR_KEY" } }
-{ "mcpServers": { "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:\\work"], "env": { "FOO": "bar" } } } }
+{
+  "mcpServers": {
+    "示例天气服务": {
+      "url": "https://example.org/mcp",
+      "headers": { "X-API-Key": "请替换为自己的凭据" },
+      "timeout": 45
+    }
+  }
+}
 ```
 
-含 `url` 视为远程、含 `command` 视为本地；名称取自 `name` 字段或包装键。解析在后端完成（`parse_mcp_config_json`），`config_json` 非空时忽略表单其余字段。
+`src/lib/mcp.ts` 负责往返转换，`mcp_config.rs` 在后端再次校验。SQLite 的 `mcp_servers` 以明文保存服务参数。前端收到的命令参数、环境变量值、请求头值和 URL 中的敏感部分会被遮盖。原目标不变时可保留掩码，变更目标或字段后需要重新输入，勿把带掩码的显示值当作可导出的完整配置。
 
-## 5. Tauri 命令与事件
+## 联网搜索与排错
 
-- `list_mcp_servers` / `add_mcp_server` / `update_mcp_server` / `remove_mcp_server`
-  / `set_mcp_server_enabled(id, enabled)` / `list_mcp_server_tools(id)`
-- 状态徽标：`connected`（含工具数）/ `disabled` / `pending_restart`（重启后生效）/ `error`（含原因）。
-- 每次变更 emit `mcp-servers-changed`，设置页监听后刷新列表。
+内置 `web_search` 支持博查和 Tavily，凭据与可选服务地址由“常规”页配置。变更服务或接口时要重新填写密钥。搜索不会自动把本地文档或桌面状态作为检索词。
 
-## 6. 设置页
-
-设置 → 「MCP 服务」tab：服务器卡片列表（名称、本地/远程徽标、状态徽标）、
-启用开关（即时生效，不走底部「保存」）、查看工具、编辑、删除、新增表单
-（远程填 URL + 请求头；本地填命令/参数/环境变量；或切换 JSON 导入直接粘贴标准 MCP 配置）。
-
-## 7. 排错
-
-- 卡片显示「连接失败」：鼠标查看错误文本；同时查 `data/logs/` 下应用日志中的
-  `MCP 服务器「…」连接失败` 行。
-- 本地命令常见原因：命令不在 PATH（用绝对路径）、参数含空格（当前按空格切分，
-  含空格路径暂不支持）、服务器未实现 stdio 传输。
-- 「重启后生效」：本地 MCP 新增/修改配置后的预期状态，重启应用即可。
-- 工具调不通：在卡片上点「查看工具」确认已发现工具；代理任务结论可在日志中按
-  `agent task` 关键字检索。
+1. 本地服务显示需要重启时，先确认命令路径和参数数组，重启桌宠再查看工具列表。
+2. 远程连接失败时，检查服务是否支持 Streamable HTTP、地址和认证方式。连接设置更新后旧任务可能失效，可重新发起请求。
+3. 普通聊天没有显示工具时，先确认用户本轮是否明确提出请求。系统感知的权限与 MCP 无关。
+4. 外部服务可能拥有读写本机文件、运行程序或访问网络的权限。只配置可信任的目标，日志排错时勿附带明文凭据和完整响应。

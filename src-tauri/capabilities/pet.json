@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pet",
+  "description": "仅桌宠本体使用自定义拖动区域",
+  "windows": ["pet"],
+  "permissions": ["core:window:allow-start-dragging"]
+}

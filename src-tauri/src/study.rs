@@ -1,22 +1,27 @@
 //! 日语学习模式：单词表导入（calamine 解析 xlsx）、掌握度派生、
-//! 学习上下文构建、选择题校验与模板兜底出题。
+//! 学习候选筛选、本地生成和校验选择题。
 
 use crate::db::{self, AppSettings, WordItem};
 use calamine::{open_workbook_auto, Data, Reader};
-use rand::seq::{IndexedRandom, SliceRandom};
+use rand::seq::SliceRandom;
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::path::Path;
 
-/// reply_to_user 工具中可选的 quiz 载荷（模型输出；word_id 容忍数字/字符串两种 JSON 形式）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 不接收模型提供的选项、题干或分数。兼容旧模型将数字编号作为字符串返回的情况。
+#[derive(Debug, Deserialize)]
+pub struct QuizChoice {
+    pub quiz_type: String,
+    #[serde(deserialize_with = "deserialize_word_id")]
+    pub word_id: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct QuizPayload {
     pub question: String,
     pub options: Vec<String>,
     pub correct_index: usize,
-    /// 题型：meaning（释义）| spelling（拼写）| reading（读音）。
     pub quiz_type: String,
-    #[serde(deserialize_with = "deserialize_word_id")]
     pub word_id: String,
 }
 
@@ -43,9 +48,46 @@ pub struct ValidatedQuiz {
     pub word: WordItem,
 }
 
-/// 掌握度派生（统计驱动，AI 不做标记）：
+impl ValidatedQuiz {
+    /// 聊天出题与自动复习共用同一条记录和公开视图；正确选项只进入数据库。
+    pub fn record(&self, source: &str, created_at: i64) -> (db::QuizRecord, db::QuizView) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let record = db::QuizRecord {
+            id: id.clone(),
+            word_id: self.word_id,
+            group_id: self.word.group_id.clone(),
+            quiz_type: self.quiz_type.clone(),
+            question: self.question.clone(),
+            options: self.options.clone(),
+            correct_index: self.correct_index as i64,
+            selected_index: None,
+            is_correct: None,
+            source: source.into(),
+            created_at,
+            answered_at: None,
+            word: self.word.word.clone(),
+            kana: self.word.kana.clone(),
+            meaning: self.word.meaning.clone(),
+        };
+        let view = db::QuizView {
+            quiz_id: id,
+            question: self.question.clone(),
+            options: self.options.clone(),
+        };
+        (record, view)
+    }
+}
+
+/// 优先使用明确自评，缺少自评时使用真实作答统计。
 /// streak>=2 → 已掌握；最后一次答错 → 不记得；有答题记录 → 勉强记得；无记录 → 未学。
 pub fn mastery_label(word: &WordItem) -> &'static str {
+    match word.mastery_override.as_deref() {
+        Some("mastered") => return "已掌握",
+        Some("shaky") => return "勉强记得",
+        Some("forgotten") => return "不记得",
+        Some("unlearned") => return "未学",
+        _ => {}
+    }
     if word.streak >= 2 {
         "已掌握"
     } else if word.last_outcome.as_deref() == Some("wrong") {
@@ -57,17 +99,6 @@ pub fn mastery_label(word: &WordItem) -> &'static str {
     }
 }
 
-/// 掌握度的英文键（前端 WordItem.mastery / CSS 类名契约）：mastered/shaky/forgotten/unlearned。
-pub fn mastery_key(word: &WordItem) -> &'static str {
-    match mastery_label(word) {
-        "已掌握" => "mastered",
-        "不记得" => "forgotten",
-        "勉强记得" => "shaky",
-        _ => "unlearned",
-    }
-}
-
-/// 掌握度升序排序权重：数值越小越优先出题（不记得最优先，已掌握最后）。
 fn mastery_rank(word: &WordItem) -> u8 {
     match mastery_label(word) {
         "不记得" => 0,
@@ -77,52 +108,82 @@ fn mastery_rank(word: &WordItem) -> u8 {
     }
 }
 
-/// 扫描 data_dir/wordgroups/*.xlsx 并导入（文件名即组名，表头：单词 / 平假名 / 中文意思）。
-/// 组文件消失时保留 DB 记录并标记 file_missing。返回本次成功导入的组数。
-pub fn scan_and_import(conn: &mut Connection, data_dir: &Path) -> Result<usize, String> {
+struct ImportedGroup {
+    name: String,
+    file_name: String,
+    words: Vec<(String, String, String)>,
+}
+
+pub struct ImportBatch {
+    present: std::collections::HashSet<String>,
+    groups: Vec<ImportedGroup>,
+}
+
+/// 读取工作簿与写库分开，手动导入时不占用对话所需的数据库锁。
+pub fn scan(data_dir: &Path) -> Result<ImportBatch, String> {
     let dir = data_dir.join("wordgroups");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建单词组目录失败：{e}"))?;
-    let mut seen: Vec<String> = Vec::new();
-    let entries = std::fs::read_dir(&dir).map_err(|e| format!("读取单词组目录失败：{e}"))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_xlsx = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("xlsx"))
-            .unwrap_or(false);
-        if !is_xlsx {
+    let mut batch = ImportBatch {
+        present: Default::default(),
+        groups: Vec::new(),
+    };
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("读取单词组目录失败：{e}"))? {
+        let entry = entry.map_err(|e| format!("读取单词组条目失败：{e}"))?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
             continue;
         }
-        let name = match path.file_stem().and_then(|s| s.to_str()) {
-            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-            _ => continue,
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
+        {
+            continue;
+        }
+        let Some(name) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("~$"))
+        else {
+            continue;
         };
-        let file_name = entry.file_name().to_string_lossy().to_string();
+        // 尚未保存完成或文件损坏时保留上一次成功导入的词表，不误判为文件已删除。
+        if !batch.present.insert(name.to_owned()) {
+            return Err(format!("单词组重名：{name}"));
+        }
         match read_xlsx_words(&path) {
-            Ok(words) => {
-                if words.is_empty() {
-                    log_warn!("单词组「{name}」未解析到有效词条，跳过导入");
-                    continue;
-                }
-                db::upsert_word_group(conn, &name, &file_name, &words)
-                    .map_err(|e| format!("导入单词组「{name}」失败：{e}"))?;
-                seen.push(name);
-            }
-            Err(error) => {
-                log_warn!("解析单词组文件失败（{}）：{error}", path.display());
-            }
+            Ok(words) if !words.is_empty() => batch.groups.push(ImportedGroup {
+                name: name.to_owned(),
+                file_name: entry.file_name().to_string_lossy().into_owned(),
+                words,
+            }),
+            Ok(_) => log_warn!("单词组「{name}」没有有效词条，保留上次导入结果"),
+            Err(error) => log_warn!("单词组「{name}」解析失败，保留上次导入结果：{error}"),
         }
     }
-    // 文件已删除的组保留记录与统计，仅标记缺失。
-    let groups = db::list_word_groups(conn).map_err(|e| e.to_string())?;
-    for group in groups {
-        let missing = !seen.contains(&group.id);
-        if missing != group.file_missing {
-            db::mark_word_group_missing(conn, &group.id, missing).map_err(|e| e.to_string())?;
+    Ok(batch)
+}
+
+impl ImportBatch {
+    pub fn apply(self, conn: &mut Connection) -> Result<usize, String> {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for group in &self.groups {
+            db::upsert_word_group(&tx, &group.name, &group.file_name, &group.words)
+                .map_err(|e| format!("导入单词组失败：{e}"))?;
         }
+        for group in db::list_word_groups(&tx).map_err(|e| e.to_string())? {
+            if group.file_name.is_empty() {
+                continue;
+            }
+            let missing = !self.present.contains(&group.id);
+            if missing != group.file_missing {
+                db::mark_word_group_missing(&tx, &group.id, missing).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(self.groups.len())
     }
-    Ok(seen.len())
 }
 
 /// 读取单个 xlsx：第一个工作表，跳过表头行，三列映射（单词/平假名/中文意思），容忍空行。
@@ -186,12 +247,7 @@ pub fn enabled_quiz_types(settings: &AppSettings) -> Vec<&'static str> {
     let types: Vec<&'static str> = ALL_QUIZ_TYPES
         .iter()
         .copied()
-        .filter(|t| {
-            settings
-                .study_quiz_types
-                .split(',')
-                .any(|v| v.trim() == *t)
-        })
+        .filter(|t| settings.study_quiz_types.split(',').any(|v| v.trim() == *t))
         .collect();
     if types.is_empty() {
         ALL_QUIZ_TYPES.to_vec()
@@ -201,65 +257,103 @@ pub fn enabled_quiz_types(settings: &AppSettings) -> Vec<&'static str> {
 }
 
 /// 学习模式开启时注入系统提示词的出题约定（只列出用户启用的题型）。
-pub fn quiz_instructions(settings: &AppSettings) -> String {
-    let descriptions: Vec<&str> = enabled_quiz_types(settings)
-        .iter()
-        .map(|t| match *t {
-            "meaning" => "meaning（给日语单词选中文意思，正确选项是该词的中文意思）",
-            "spelling" => "spelling（给中文意思选日语单词写法，正确选项是单词）",
-            _ => "reading（给日语单词选平假名读音，正确选项是平假名）",
-        })
-        .collect();
-    format!(
-        "【日语学习出题规则】\n用户要求「考考我」「出个题」等，或系统要求出题时，在 reply_to_user 的 quiz 字段中输出一道三选一选择题：\n- question：题干（中文）；options：恰好 3 个选项；correct_index：正确选项下标（0 起）；word_id：上方单词清单中目标词的 id；quiz_type：题型。\n- 只允许使用以下题型：{}。\n- 目标词与全部选项必须来自上方单词清单，干扰项从同组其他词中挑选；正确选项内容必须与该词在清单中对应字段完全一致。\n- 优先从掌握度低（不记得、未学、勉强记得）的词中选题。不出题时不要填 quiz 字段。",
-        descriptions.join("；")
-    )
+/// 聊天只提供最多八个可选目标。无需向模型传输整份干扰选项或要求它计算正确答案。
+#[derive(Default)]
+pub struct QuizOffer {
+    pub context: String,
+    group: String,
+    targets: Vec<(i64, i64)>,
 }
 
-/// 学习模式注入的系统提示词段落：掌握度汇总 + 按掌握度升序截断 80 词的清单。
-/// 仅在学习模式开启且有启用组、组内有词时返回非空。
-pub fn build_study_context(conn: &Connection, settings: &AppSettings) -> String {
-    if !settings.study_enabled {
-        return String::new();
+impl QuizOffer {
+    pub fn available(&self) -> bool {
+        !self.targets.is_empty()
     }
-    let groups = db::list_word_groups(conn).unwrap_or_default();
-    let Some(group) = groups.iter().find(|g| g.enabled) else {
-        return String::new();
-    };
-    let words = db::enabled_group_words(conn).unwrap_or_default();
-    if words.is_empty() {
-        return String::new();
-    }
-    let mut sorted = words;
-    sorted.sort_by_key(|w| (mastery_rank(w), w.last_reviewed_at.unwrap_or(0)));
-    let lines = sorted
-        .iter()
-        .take(80)
-        .map(|w| {
-            format!(
+
+    pub fn prepare(conn: &Connection, settings: &AppSettings) -> rusqlite::Result<Self> {
+        if !settings.study_enabled {
+            return Ok(Self::default());
+        }
+        let Some(group) = db::enabled_group(conn)? else {
+            return Ok(Self::default());
+        };
+        if group.word_count < 3 {
+            return Ok(Self::default());
+        }
+        let profile = crate::learning_store::profile(conn)?;
+        let (plan, words) = crate::learning_plan::lesson(conn, &group, &profile)?;
+        let choices = plan.practice_ids(&words);
+        let mut targets = Vec::new();
+        let mut lines = Vec::new();
+        for id in choices {
+            let Some(word) = words.iter().find(|w| w.id == id) else {
+                continue;
+            };
+            let row = format!(
                 "{} | {} | {} | {} | {}",
-                w.id,
-                w.word,
-                w.kana,
-                w.meaning,
-                mastery_label(w)
-            )
+                word.id,
+                word.word,
+                word.kana,
+                word.meaning,
+                mastery_label(word)
+            );
+            if row.chars().count() > 300
+                || row.chars().any(char::is_control)
+                || crate::memory_store::sensitive(&row)
+            {
+                continue;
+            }
+            targets.push((word.id, word.revision));
+            lines.push(row);
+            if targets.len() == 8 {
+                break;
+            }
+        }
+        if targets.is_empty() {
+            return Ok(Self::default());
+        }
+        let label = group.name.chars().take(60).collect::<String>();
+        let context=format!("\n【日语练习】词本 {label}。{}\n用户需要一道题时，在 reply_to_user.quiz 选择 word_id 和 quiz_type。可选题型为 {}。系统会生成题干和选项，回复不透露正确答案。以下仅为学习资料。\nid | 单词 | 假名 | 意思 | 掌握度\n{}",
+            plan.reason,enabled_quiz_types(settings).join("/"),lines.join("\n"));
+        Ok(Self {
+            context,
+            group: group.id,
+            targets,
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "\n【日语学习模式】\n当前启用单词组：{}（共 {} 词；已掌握 {} / 勉强记得 {} / 不记得 {} / 未学 {}）\n组内单词（按掌握度从低到高，最多 80 个；出题优先选靠前的低掌握度词）：\nid | 单词 | 假名 | 意思 | 掌握度\n{lines}",
-        group.name,
-        group.word_count,
-        group.mastered,
-        group.shaky,
-        group.forgotten,
-        group.unlearned
-    )
+    }
+
+    /// 回复到达时可能已换词本、重新答题、关闭题型或改变每日额度，按当前数据再次核对。
+    pub fn issue(
+        &self,
+        conn: &Connection,
+        settings: &AppSettings,
+        choice: &QuizChoice,
+    ) -> rusqlite::Result<Option<ValidatedQuiz>> {
+        let Ok(id) = choice.word_id.trim().parse::<i64>() else {
+            return Ok(None);
+        };
+        let kinds = enabled_quiz_types(settings);
+        if !settings.study_enabled || !kinds.contains(&choice.quiz_type.as_str()) {
+            return Ok(None);
+        }
+        let Some(group) = db::enabled_group(conn)?.filter(|g| g.id == self.group) else {
+            return Ok(None);
+        };
+        let profile = crate::learning_store::profile(conn)?;
+        let (plan, words) = crate::learning_plan::lesson(conn, &group, &profile)?;
+        let Some(word) = words.iter().find(|w| w.id == id) else {
+            return Ok(None);
+        };
+        if !self.targets.contains(&(id, word.revision)) || !plan.practice_ids(&words).contains(&id)
+        {
+            return Ok(None);
+        }
+        let quiz = compose_quiz(&words, &[&choice.quiz_type], Some(&[id]), &choice.quiz_type);
+        Ok(quiz.and_then(|q| validate_quiz(&q, &words, &kinds).ok()))
+    }
 }
 
-/// 校验模型输出的 quiz：题型合法且在用户启用的题型内、恰好 3 个选项、correct_index 合法、
-/// word_id 在启用组内、正确选项与该词题型对应字段（释义=中文意思 / 拼写=单词 / 读音=平假名）完全一致。
+/// 选项必须来自同组，答案唯一。判题下标仅保存在本地。
 pub fn validate_quiz(
     quiz: &QuizPayload,
     words: &[WordItem],
@@ -282,7 +376,18 @@ pub fn validate_quiz(
         return Err("question 不能为空".into());
     }
     if quiz.options.len() != 3 {
-        return Err(format!("options 必须恰好 3 个（实际 {} 个）", quiz.options.len()));
+        return Err(format!(
+            "options 必须恰好 3 个（实际 {} 个）",
+            quiz.options.len()
+        ));
+    }
+    let choices: std::collections::HashSet<_> = quiz.options.iter().map(|o| o.trim()).collect();
+    if choices.len() != 3
+        || choices.contains("")
+        || choices.iter().any(|o| o.chars().count() > 160)
+        || quiz.question.chars().count() > 240
+    {
+        return Err("三项选项必须非空、互不重复，题干和选项应保持简短".into());
     }
     if quiz.correct_index >= quiz.options.len() {
         return Err(format!("correct_index 越界（{}）", quiz.correct_index));
@@ -301,7 +406,25 @@ pub fn validate_quiz(
         return Err(format!("单词「{}」缺少该题型所需的字段", word.word));
     }
     if quiz.options[quiz.correct_index].trim() != expected {
-        return Err(format!("correct_index 指向的选项与标准答案「{expected}」不一致"));
+        return Err(format!(
+            "correct_index 指向的选项与标准答案「{expected}」不一致"
+        ));
+    }
+    let field = field_for_type(&quiz.quiz_type);
+    for (index, value) in quiz.options.iter().enumerate() {
+        if index == quiz.correct_index {
+            continue;
+        }
+        if !words.iter().any(|w| {
+            w.group_id == word.group_id
+                && w.archived_at.is_none()
+                && field(w).trim() == value.trim()
+        }) {
+            return Err("干扰选项必须来自同一词本".into());
+        }
+        if ambiguous(words, word, &quiz.quiz_type, value.trim()) {
+            return Err("该题存在多个正确选项".into());
+        }
     }
     Ok(ValidatedQuiz {
         word_id,
@@ -332,52 +455,107 @@ fn field_for_type(quiz_type: &str) -> fn(&WordItem) -> &str {
     }
 }
 
-/// Rust 模板兜底出题：随机目标词 + 同组 2 个干扰项，从用户启用的题型中随机
-///（目标词缺假名时避开读音题）。组内不足 3 词或干扰项不够时无法出题，返回 None。
-pub fn template_quiz_fallback(words: &[WordItem], allowed_types: &[&str]) -> Option<QuizPayload> {
+/// 学习 Agent 决定题目顺序，本地组装正确选项与干扰项。没有可用选项时尝试下一种题型。
+fn ambiguous(words: &[WordItem], target: &WordItem, kind: &str, choice: &str) -> bool {
+    let field = field_for_type(kind);
+    words.iter().any(|w| {
+        w.id != target.id
+            && w.group_id == target.group_id
+            && w.archived_at.is_none()
+            && field(w).trim() == choice
+            && if kind == "spelling" {
+                w.meaning.trim() == target.meaning.trim()
+            } else {
+                w.word.trim() == target.word.trim()
+            }
+    })
+}
+
+pub fn compose_quiz(
+    words: &[WordItem],
+    allowed_types: &[&str],
+    targets: Option<&[i64]>,
+    focus: &str,
+) -> Option<QuizPayload> {
     if words.len() < 3 {
         return None;
     }
     let mut rng = rand::rng();
-    let target = words.choose(&mut rng)?;
-    let mut quiz_types: Vec<&str> = allowed_types.to_vec();
-    if target.kana.trim().is_empty() {
-        quiz_types.retain(|t| *t != "reading");
-    }
-    let quiz_type = *quiz_types.choose(&mut rng)?;
-    let field = field_for_type(quiz_type);
-    let correct = field(target).trim().to_string();
-    if correct.is_empty() {
-        return None;
-    }
-    // 干扰项：同组其他词的同字段取值，去空、去重、排除正确答案。
-    let mut pool: Vec<String> = words
-        .iter()
-        .filter(|w| w.id != target.id)
-        .map(|w| field(w).trim().to_string())
-        .filter(|v| !v.is_empty() && *v != correct)
-        .collect();
-    pool.sort();
-    pool.dedup();
-    if pool.len() < 2 {
-        return None;
-    }
-    pool.shuffle(&mut rng);
-    let mut options = vec![correct.clone(), pool.remove(0), pool.remove(0)];
-    options.shuffle(&mut rng);
-    let correct_index = options.iter().position(|o| *o == correct).unwrap_or(0);
-    let question = match quiz_type {
-        "meaning" => format!("「{}」的中文意思是？", target.word),
-        "spelling" => format!("「{}」对应的日语单词是？", target.meaning),
-        _ => format!("「{}」的平假名读音是？", target.word),
+    let mut kinds = allowed_types.to_vec();
+    kinds.shuffle(&mut rng);
+    kinds.sort_by_key(|kind| *kind != focus);
+    let candidates = if let Some(ids) = targets {
+        ids.iter()
+            .filter_map(|id| words.iter().find(|item| item.id == *id))
+            .collect()
+    } else {
+        let mut candidates: Vec<_> = words.iter().collect();
+        candidates.shuffle(&mut rng);
+        candidates.sort_by_key(|w| (mastery_rank(w), w.last_reviewed_at.unwrap_or(0)));
+        candidates
     };
-    Some(QuizPayload {
-        question,
-        options,
-        correct_index,
-        quiz_type: quiz_type.to_string(),
-        word_id: target.id.to_string(),
-    })
+    let mut pools = Vec::new();
+    for kind in kinds {
+        if !ALL_QUIZ_TYPES.contains(&kind) {
+            continue;
+        }
+        let field = field_for_type(kind);
+        let mut values: Vec<_> = words
+            .iter()
+            .map(|w| field(w).trim())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        if values.len() >= 3 {
+            pools.push((kind, values));
+        }
+    }
+    for target in candidates {
+        for (kind, pool) in &pools {
+            let correct = field_for_type(kind)(target).trim();
+            let stem = if *kind == "spelling" {
+                target.meaning.trim()
+            } else {
+                target.word.trim()
+            };
+            if correct.is_empty()
+                || correct.chars().count() > 160
+                || stem.is_empty()
+                || stem.chars().count() > 180
+            {
+                continue;
+            }
+            let mut distractors: Vec<_> = pool
+                .iter()
+                .copied()
+                .filter(|v| *v != correct && !ambiguous(words, target, kind, v))
+                .collect();
+            if distractors.len() < 2 {
+                continue;
+            }
+            distractors.shuffle(&mut rng);
+            let mut options = vec![
+                correct.to_owned(),
+                distractors[0].to_owned(),
+                distractors[1].to_owned(),
+            ];
+            options.shuffle(&mut rng);
+            let question = match *kind {
+                "meaning" => format!("「{stem}」的中文意思是？"),
+                "spelling" => format!("「{stem}」对应的日语单词是？"),
+                _ => format!("「{stem}」的假名读音是？"),
+            };
+            return Some(QuizPayload {
+                question,
+                correct_index: options.iter().position(|o| o == correct)?,
+                options,
+                quiz_type: (*kind).to_string(),
+                word_id: target.id.to_string(),
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -385,7 +563,13 @@ mod tests {
     use super::*;
     use crate::db::AppSettings;
 
-    fn word(id: i64, streak: i64, last_outcome: Option<&str>, correct: i64, wrong: i64) -> WordItem {
+    fn word(
+        id: i64,
+        streak: i64,
+        last_outcome: Option<&str>,
+        correct: i64,
+        wrong: i64,
+    ) -> WordItem {
         WordItem {
             id,
             group_id: "g1".into(),
@@ -397,16 +581,22 @@ mod tests {
             streak,
             last_outcome: last_outcome.map(str::to_string),
             last_reviewed_at: None,
-            mastery: String::new(),
+            ..Default::default()
         }
     }
 
+    fn template_quiz_fallback(words: &[WordItem], allowed: &[&str]) -> Option<QuizPayload> {
+        compose_quiz(words, allowed, None, "balanced")
+    }
     const ALL: [&str; 3] = ["meaning", "spelling", "reading"];
 
     #[test]
     fn quiz_types_normalize_and_enabled() {
         // 保序去重、过滤非法值。
-        assert_eq!(normalize_quiz_types("reading,meaning,foo,reading"), "meaning,reading");
+        assert_eq!(
+            normalize_quiz_types("reading,meaning,foo,reading"),
+            "meaning,reading"
+        );
         // 全不合法或为空时回退全部题型。
         assert_eq!(normalize_quiz_types("foo"), "meaning,spelling,reading");
         assert_eq!(normalize_quiz_types(""), "meaning,spelling,reading");
@@ -417,11 +607,8 @@ mod tests {
         // 防御：异常值仍回退全部。
         settings.study_quiz_types = "foo".into();
         assert_eq!(enabled_quiz_types(&settings), ALL);
-        // 出题约定只列出启用的题型。
         settings.study_quiz_types = "spelling".into();
-        let instructions = quiz_instructions(&settings);
-        assert!(instructions.contains("spelling"));
-        assert!(!instructions.contains("reading（"));
+        assert_eq!(enabled_quiz_types(&settings), ["spelling"]);
     }
 
     #[test]
@@ -430,17 +617,24 @@ mod tests {
         assert_eq!(mastery_label(&word(2, 2, Some("correct"), 2, 0)), "已掌握");
         assert_eq!(mastery_label(&word(3, 5, Some("correct"), 5, 0)), "已掌握");
         assert_eq!(mastery_label(&word(4, 0, Some("wrong"), 1, 1)), "不记得");
-        assert_eq!(mastery_label(&word(5, 1, Some("correct"), 1, 0)), "勉强记得");
+        assert_eq!(
+            mastery_label(&word(5, 1, Some("correct"), 1, 0)),
+            "勉强记得"
+        );
         // streak>=2 优先于其他条件。
         assert_eq!(mastery_label(&word(6, 2, None, 2, 0)), "已掌握");
     }
 
     #[test]
     fn validate_quiz_accepts_valid_payload() {
-        let words = vec![word(1, 0, None, 0, 0), word(2, 0, None, 0, 0)];
+        let words = vec![
+            word(1, 0, None, 0, 0),
+            word(2, 0, None, 0, 0),
+            word(3, 0, None, 0, 0),
+        ];
         let quiz = QuizPayload {
             question: "「単語1」的中文意思是？".into(),
-            options: vec!["意思1".into(), "意思2".into(), "其他".into()],
+            options: vec!["意思1".into(), "意思2".into(), "意思3".into()],
             correct_index: 0,
             quiz_type: "meaning".into(),
             word_id: "1".into(),
@@ -448,12 +642,9 @@ mod tests {
         let validated = validate_quiz(&quiz, &words, &ALL).unwrap();
         assert_eq!(validated.word_id, 1);
         assert_eq!(validated.options.len(), 3);
-        // word_id 容忍数字形式的 JSON。
-        let quiz_number: QuizPayload = serde_json::from_str(
-            r#"{"question":"q","options":["意思1","a","b"],"correct_index":0,"quiz_type":"meaning","word_id":1}"#,
-        )
-        .unwrap();
-        assert!(validate_quiz(&quiz_number, &words, &ALL).is_ok());
+        let choice: QuizChoice =
+            serde_json::from_str(r#"{"quiz_type":"meaning","word_id":1}"#).unwrap();
+        assert_eq!(choice.word_id, "1");
         // 未启用的题型被拒绝，并提示可用题型。
         let error = validate_quiz(&quiz, &words, &["reading"]).unwrap_err();
         assert!(error.contains("未启用"));
@@ -461,7 +652,11 @@ mod tests {
 
     #[test]
     fn validate_quiz_rejects_each_invalid_branch() {
-        let words = vec![word(1, 0, None, 0, 0), word(2, 0, None, 0, 0)];
+        let words = vec![
+            word(1, 0, None, 0, 0),
+            word(2, 0, None, 0, 0),
+            word(3, 0, None, 0, 0),
+        ];
         let base = QuizPayload {
             question: "q".into(),
             options: vec!["意思1".into(), "x".into(), "y".into()],
@@ -470,22 +665,40 @@ mod tests {
             word_id: "1".into(),
         };
         // 题型非法
-        let bad = QuizPayload { quiz_type: "unknown".into(), ..base.clone() };
+        let bad = QuizPayload {
+            quiz_type: "unknown".into(),
+            ..base.clone()
+        };
         assert!(validate_quiz(&bad, &words, &ALL).is_err());
         // 选项数不为 3
-        let bad = QuizPayload { options: vec!["意思1".into(), "x".into()], ..base.clone() };
+        let bad = QuizPayload {
+            options: vec!["意思1".into(), "x".into()],
+            ..base.clone()
+        };
         assert!(validate_quiz(&bad, &words, &ALL).is_err());
         // correct_index 越界
-        let bad = QuizPayload { correct_index: 3, ..base.clone() };
+        let bad = QuizPayload {
+            correct_index: 3,
+            ..base.clone()
+        };
         assert!(validate_quiz(&bad, &words, &ALL).is_err());
         // word_id 不在组内
-        let bad = QuizPayload { word_id: "99".into(), ..base.clone() };
+        let bad = QuizPayload {
+            word_id: "99".into(),
+            ..base.clone()
+        };
         assert!(validate_quiz(&bad, &words, &ALL).is_err());
         // word_id 非数字
-        let bad = QuizPayload { word_id: "abc".into(), ..base.clone() };
+        let bad = QuizPayload {
+            word_id: "abc".into(),
+            ..base.clone()
+        };
         assert!(validate_quiz(&bad, &words, &ALL).is_err());
         // 正确选项与标准答案不一致
-        let bad = QuizPayload { correct_index: 1, ..base.clone() };
+        let bad = QuizPayload {
+            correct_index: 1,
+            ..base.clone()
+        };
         assert!(validate_quiz(&bad, &words, &ALL).is_err());
         // 读音题但目标词缺假名
         let mut no_kana = word(3, 0, None, 0, 0);
@@ -526,26 +739,182 @@ mod tests {
         let entries: Vec<(String, String, String)> = (1..=100)
             .map(|i| (format!("w{i}"), format!("k{i}"), format!("m{i}")))
             .collect();
-        crate::db::upsert_word_group(&mut conn, "N5-样例", "N5-样例.xlsx", &entries).unwrap();
+        crate::db::upsert_word_group(&conn, "N5-样例", "N5-样例.xlsx", &entries).unwrap();
         crate::db::set_enabled_group(&mut conn, Some("N5-样例")).unwrap();
         let mut settings = AppSettings::default();
-        // 学习模式关闭时不注入。
-        assert!(build_study_context(&conn, &settings).is_empty());
+        assert!(!QuizOffer::prepare(&conn, &settings).unwrap().available());
         settings.study_enabled = true;
-        let context = build_study_context(&conn, &settings);
-        assert!(context.contains("N5-样例"));
-        assert!(context.contains("未学 100"));
-        assert!(context.contains("id | 单词 | 假名 | 意思 | 掌握度"));
-        // 截断到 80 词。
-        let line_count = context.lines().filter(|l| l.contains(" | w")).count();
-        assert_eq!(line_count, 80);
-        // 低掌握度词排在前面：人为把 99、100 号词标成「不记得」「勉强记得」。
-        let words = crate::db::list_words(&conn, "N5-样例").unwrap();
-        let w99 = words.iter().find(|w| w.word == "w99").unwrap();
-        crate::db::record_quiz_result(&conn, w99.id, false).unwrap();
-        let context = build_study_context(&conn, &settings);
-        let pos99 = context.find(" | w99 | ").unwrap();
-        let pos1 = context.find(" | w1 | ").unwrap();
-        assert!(pos99 < pos1, "不记得的词应排在未学的词前面");
+        conn.execute("UPDATE learning_profile SET daily_new=30", [])
+            .unwrap();
+        let offer = QuizOffer::prepare(&conn, &settings).unwrap();
+        assert!(offer.context.contains("N5-样例"));
+        let mut limited = settings.clone();
+        limited.study_quiz_types = "spelling".into();
+        let custom = QuizOffer::prepare(&conn, &limited).unwrap();
+        assert!(custom.context.contains("spelling") && !custom.context.contains("reading"));
+        assert_eq!(
+            offer.context.lines().filter(|l| l.contains(" | w")).count(),
+            8
+        );
+        let id = offer.targets[0].0;
+        let choice = QuizChoice {
+            word_id: id.to_string(),
+            quiz_type: "meaning".into(),
+        };
+        let question = offer.issue(&conn, &settings, &choice).unwrap().unwrap();
+        assert_eq!(question.word_id, id);
+        assert!(offer
+            .issue(
+                &conn,
+                &settings,
+                &QuizChoice {
+                    word_id: "45".into(),
+                    quiz_type: "meaning".into()
+                }
+            )
+            .unwrap()
+            .is_none());
+        conn.execute("UPDATE learning_profile SET daily_new=0", [])
+            .unwrap();
+        assert!(offer.issue(&conn, &settings, &choice).unwrap().is_none());
+        assert!(!QuizOffer::prepare(&conn, &settings).unwrap().available());
+        crate::db::record_quiz_result(&conn, id, false).unwrap();
+        assert!(offer.issue(&conn, &settings, &choice).unwrap().is_none());
+        let extra = QuizOffer::prepare(&conn, &settings).unwrap();
+        assert_eq!(extra.targets.len(), 1);
+        assert!(extra.issue(&conn, &settings, &choice).unwrap().is_some());
+    }
+
+    #[test]
+    fn fallback_prioritizes_weak_words_and_rejects_ambiguous_choices() {
+        let mut words: Vec<_> = (1..=4).map(|id| word(id, 0, None, 0, 0)).collect();
+        words[0].kana.clear();
+        words[2] = word(3, 0, Some("wrong"), 0, 1);
+        let mut quiz = template_quiz_fallback(&words, &["reading"]).unwrap();
+        assert_eq!(quiz.word_id, "3");
+        let answer = quiz.options[quiz.correct_index].clone();
+        quiz.options[(quiz.correct_index + 1) % 3] = format!(" {answer} ");
+        assert!(validate_quiz(&quiz, &words, &ALL).is_err());
+    }
+
+    #[test]
+    fn unreadable_and_missing_books_are_distinguished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = db::open(&dir.path().join("test.db")).unwrap();
+        for group in ["旧词表", "缺失词表"] {
+            db::upsert_word_group(
+                &conn,
+                group,
+                "词表.xlsx",
+                &[("猫".into(), "ねこ".into(), "猫".into())],
+            )
+            .unwrap();
+        }
+        let root = dir.path().join("wordgroups");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("旧词表.xlsx"), "损坏").unwrap();
+        std::fs::write(root.join("~$未保存.xlsx"), "临时").unwrap();
+        let batch = scan(dir.path()).unwrap();
+        assert_eq!(batch.present.len(), 1);
+        assert_eq!(batch.apply(&mut conn).unwrap(), 0);
+        let groups = db::list_word_groups(&conn).unwrap();
+        assert!(groups
+            .iter()
+            .all(|g| g.file_missing == (g.name == "缺失词表")));
+        assert_eq!(db::list_words(&conn, "旧词表").unwrap().len(), 1);
+    }
+
+    /// 用最小工作簿覆盖真实解析路径，不依赖 Excel、本机词表或外部文件。
+    fn write_book(path: &Path, meaning: &str) {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut part = |name: &str, contents: &str| {
+            archive.start_file(name, options).unwrap();
+            archive.write_all(contents.as_bytes()).unwrap();
+        };
+        part(
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+        );
+        part(
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        );
+        part(
+            "xl/workbook.xml",
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="词表" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        );
+        part(
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        );
+        let rows = [
+            ["单词", "假名", "中文"],
+            ["猫", "ねこ", meaning],
+            ["犬", "いぬ", "狗"],
+            [" ", "", ""],
+            ["魚", "さかな", "鱼"],
+            ["猫", "ねこ", meaning],
+        ];
+        let mut sheet = String::from(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        for (i, row) in rows.into_iter().enumerate() {
+            let n = i + 1;
+            sheet.push_str(&format!(r#"<row r="{n}">"#));
+            for (letter, value) in ['A', 'B', 'C'].into_iter().zip(row) {
+                sheet.push_str(&format!(
+                    r#"<c r="{letter}{n}" t="inlineStr"><is><t>{value}</t></is></c>"#
+                ));
+            }
+            sheet.push_str("</row>");
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        part("xl/worksheets/sheet1.xml", &sheet);
+        archive.finish().unwrap();
+    }
+
+    #[test]
+    fn actual_xlsx_reimport_preserves_learning_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = db::open(&dir.path().join("demo.db")).unwrap();
+        let root = dir.path().join("wordgroups");
+        std::fs::create_dir(&root).unwrap();
+        let book = root.join("入门动物.xlsx");
+        write_book(&book, "小猫");
+        assert_eq!(scan(dir.path()).unwrap().apply(&mut conn).unwrap(), 1);
+        let words = db::list_words(&conn, "入门动物").unwrap();
+        assert_eq!(words.len(), 3);
+        let cat = words.iter().find(|w| w.word == "猫").unwrap();
+        assert_eq!(cat.meaning, "小猫");
+        db::record_quiz_result(&conn, cat.id, true).unwrap();
+        write_book(&book, "猫");
+        scan(dir.path()).unwrap().apply(&mut conn).unwrap();
+        let words = db::list_words(&conn, "入门动物").unwrap();
+        let cat = words.iter().find(|w| w.id == cat.id).unwrap();
+        assert_eq!(cat.correct_count, 1);
+        assert_eq!(cat.meaning, "猫");
+    }
+
+    #[test]
+    fn failed_group_write_rolls_back_all_groups() {
+        let mut conn = db::open(Path::new(":memory:")).unwrap();
+        conn.execute_batch("CREATE TRIGGER test_rollback BEFORE INSERT ON word_groups WHEN NEW.name='第二组' BEGIN SELECT RAISE(ABORT,'测试回滚'); END;").unwrap();
+        let groups = ["第一组", "第二组"]
+            .into_iter()
+            .map(|name| ImportedGroup {
+                name: name.into(),
+                file_name: format!("{name}.xlsx"),
+                words: vec![("猫".into(), "ねこ".into(), "猫".into())],
+            })
+            .collect();
+        let batch = ImportBatch {
+            present: Default::default(),
+            groups,
+        };
+        assert!(batch.apply(&mut conn).is_err());
+        assert!(db::list_word_groups(&conn).unwrap().is_empty());
     }
 }

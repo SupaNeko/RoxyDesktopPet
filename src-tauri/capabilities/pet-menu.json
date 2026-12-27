@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pet-menu",
+  "description": "桌宠菜单按内容调整本窗口大小，操作完成后隐藏菜单",
+  "windows": ["pet-menu"],
+  "permissions": ["core:window:allow-set-size", "core:window:allow-hide"]
+}

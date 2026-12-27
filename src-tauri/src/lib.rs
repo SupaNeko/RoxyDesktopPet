@@ -1,34 +1,70 @@
 #[macro_use]
 mod logger;
+mod llm;
 
+mod action_book;
 mod agent;
 mod asr;
 mod audio;
+mod chat_tools;
 mod commands;
+mod companion;
+mod config;
+mod conversation;
 mod db;
+#[cfg(all(test, windows, feature = "desktop-smoke"))]
+mod desktop_smoke;
 mod fullscreen_watch;
 mod global_input;
 mod gpt_sovits;
 mod hook_server;
-mod media_control;
+mod intent;
+mod learning_agent;
+mod learning_guide;
+mod learning_intent;
+mod learning_plan;
+mod learning_store;
+mod local_action_commands;
+mod local_action_process;
+mod local_action_protocol;
+mod local_action_store;
+#[cfg(all(test, windows))]
+mod local_action_tests;
+mod local_actions;
 mod mcp;
+mod mcp_commands;
+mod mcp_config;
+mod media_control;
 mod memory;
 mod memory_store;
+mod mood;
 mod native_hit_test;
 mod observer;
+mod persona;
 mod pet_interaction;
+mod reminder_store;
+mod reply;
+mod schedule_store;
 mod scheduler;
+mod schema;
 mod search;
+mod settings;
+mod settings_store;
 mod study;
+mod study_commands;
+mod study_store;
 mod system_monitor;
 mod tool_hook;
 mod tool_hook_config;
+mod turns;
 mod usage;
+mod voice_commands;
 mod voice_output;
+mod voice_reference;
 
 use std::{
-    collections::{HashMap, VecDeque},
-    path::{Path, PathBuf},
+    collections::VecDeque,
+    path::PathBuf,
     sync::{Mutex as StdMutex, OnceLock},
 };
 use tauri::{
@@ -38,7 +74,7 @@ use tauri::{
 };
 use tokio::sync::Mutex;
 
-pub struct ConversationState(pub Mutex<()>);
+pub use turns::ConversationState;
 
 /// 将数据库中的自启配置同步到 Windows 当前用户启动项。
 pub(crate) fn sync_autostart_enabled(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
@@ -64,132 +100,7 @@ pub(crate) fn sync_autostart_enabled(app: &tauri::AppHandle, enabled: bool) -> R
         .map_err(|error| format!("更新开机自启设置失败：{error}"))
 }
 
-pub struct ModelConfig {
-    pub api_key: String,
-    pub base_url: String,
-    pub model: String,
-}
-
-pub struct AsrEnvConfig {
-    pub app_id: String,
-    pub api_key: String,
-    pub api_secret: String,
-}
-
-pub struct MemoryEnvConfig {
-    pub qdrant_url: String,
-    pub embedding_base_url: String,
-    pub embedding_model: String,
-    pub embedding_api_key: String,
-    pub embedding_dimension: u32,
-}
-
-fn read_dotenv(path: &Path) -> HashMap<String, String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|content| {
-            content
-                .lines()
-                .filter_map(|line| {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        return None;
-                    }
-                    let (key, value) = line.split_once('=')?;
-                    Some((
-                        key.trim().to_string(),
-                        value.trim().trim_matches(['"', '\'']).to_string(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn model_config() -> ModelConfig {
-    let env_path = if cfg!(debug_assertions) {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".env")
-    } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".env")
-    };
-    let file = read_dotenv(&env_path);
-    let value = |key: &str, default: &str| {
-        file.get(key)
-            .cloned()
-            .unwrap_or_else(|| default.to_string())
-    };
-    ModelConfig {
-        api_key: value("DEEPSEEK_API_KEY", ""),
-        base_url: value("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-            .trim_end_matches('/')
-            .to_string(),
-        model: value("DEEPSEEK_MODEL", "deepseek-v4-flash"),
-    }
-}
-
-fn asr_env_config() -> AsrEnvConfig {
-    let env_path = if cfg!(debug_assertions) {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".env")
-    } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".env")
-    };
-    let file = read_dotenv(&env_path);
-    let value = |key: &str| file.get(key).cloned().unwrap_or_default();
-    AsrEnvConfig {
-        app_id: value("XFYUN_ASR_APP_ID"),
-        api_key: value("XFYUN_ASR_API_KEY"),
-        api_secret: value("XFYUN_ASR_API_SECRET"),
-    }
-}
-
-fn memory_env_config() -> MemoryEnvConfig {
-    let env_path = if cfg!(debug_assertions) {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".env")
-    } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".env")
-    };
-    let file = read_dotenv(&env_path);
-    let value = |key: &str, default: &str| file.get(key).cloned().unwrap_or_else(|| default.into());
-    MemoryEnvConfig {
-        qdrant_url: value("QDRANT_URL", "http://127.0.0.1:6333"),
-        embedding_base_url: value("EMBEDDING_BASE_URL", ""),
-        embedding_model: value("EMBEDDING_MODEL", ""),
-        embedding_api_key: value("EMBEDDING_API_KEY", ""),
-        embedding_dimension: value("EMBEDDING_DIMENSION", "0").parse().unwrap_or(0),
-    }
-}
-
-pub fn data_dir() -> PathBuf {
-    if cfg!(debug_assertions) {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("data")
-    } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("data")
-    }
-}
+pub use config::{data_dir, AsrEnvConfig, ModelConfig};
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct PetWindowPosition {
@@ -223,7 +134,7 @@ fn consume_programmatic_pet_move(position: tauri::PhysicalPosition<i32>) -> bool
     let Some(index) = pending.iter().position(|expected| {
         (position.x - expected.x).abs() <= 2 && (position.y - expected.y).abs() <= 2
     }) else {
-        // A real drag makes any older expected positions obsolete.
+        // 用户实际拖动后，先前的程序定位请求已失效。
         pending.clear();
         return false;
     };
@@ -246,8 +157,7 @@ fn load_pet_window_position(window: &tauri::WebviewWindow) -> Option<tauri::Phys
         ));
     }
 
-    // Migrate the short-lived top-left format. All new positions use a
-    // bottom-center anchor so changing the bubble height cannot move the pet.
+    // 兼容早期以左上角记录的位置。新版以底部中心为锚点，气泡高度变化时桌宠不会跳动。
     let migrated = tauri::PhysicalPosition::new(position.x, position.y);
     save_pet_window_position(window, migrated);
     Some(migrated)
@@ -297,130 +207,141 @@ fn reset_pet_window_position(app: &tauri::AppHandle) {
         let _ = window.show();
     }
 }
-pub fn run() {
-    crate::logger::init();
-    // 数据库文件名已从 chatpet.db 更名为 roxydesktoppet.db；旧文件存在且新文件不存在时自动迁移，保留历史数据。
-    let db_path = data_dir().join("roxydesktoppet.db");
-    let legacy_db_path = data_dir().join("chatpet.db");
-    if !db_path.exists() && legacy_db_path.exists() {
-        match std::fs::rename(&legacy_db_path, &db_path) {
-            Ok(_) => log_info!("已将旧数据库 chatpet.db 迁移为 roxydesktoppet.db"),
-            Err(err) => log_warn!("旧数据库迁移失败（{}），将创建新数据库", err),
-        }
-    }
-    let mut db = db::open(&db_path).expect("failed to open RoxyDesktopPet database");
-    log_info!("数据库已打开：{}", db_path.display());
-    // 日语学习模式：确保单词组目录存在，并启动时导入一次 data/wordgroups/*.xlsx。
-    if let Err(error) = study::scan_and_import(&mut db, &data_dir()) {
-        log_warn!("启动时导入单词组失败：{error}");
-    }
-    let voice_enabled = db::get_settings(&db, false)
-        .ok()
-        .is_some_and(|settings| settings.voice_output_mode == "gpt_sovits");
-    let memory_env = memory_env_config();
-    let mcp_servers = db::list_mcp_servers(&db).unwrap_or_default();
 
+// 组装会话状态不启动任何后台服务。桌面集成测试复用同一份状态和命令注册。
+fn app_builder(
+    db: rusqlite::Connection,
+    model: ModelConfig,
+    asr_env: AsrEnvConfig,
+    data_root: &std::path::Path,
+) -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::Builder::new().app_name("RoxyDesktopPet").build())
-        // Command state must exist before setup because configured webviews can load
-        // and invoke commands while the setup callback is still running.
+        // 窗口在 setup 完成前就可能调用命令，因此必须提前注册所需状态。
         .manage(db::DbState(Mutex::new(db)))
-        .manage(model_config())
-        .manage(asr_env_config())
-        .manage(memory_env)
+        .manage(local_actions::LocalActions::new(data_root))
+        .manage(action_book::ActionBook::new(data_root))
+        .manage(model)
+        .manage(asr_env)
         .manage(gpt_sovits::GptSoVitsState::default())
         .manage(audio::VoiceState::default())
         .manage(global_input::GlobalInputState::default())
         .manage(pet_interaction::PetInteractionState::default())
         .manage(native_hit_test::PetHitTestState::default())
-        .manage(ConversationState(Mutex::new(())))
-        .manage(voice_output::VoiceOutputState::new(&data_dir()))
+        .manage(ConversationState::default())
+        .manage(agent::AgentState::default())
+        .manage(observer::ObserverState::default())
+        .manage(scheduler::StudyState::default())
+        .manage(voice_output::VoiceOutputState::default())
         .manage(tool_hook::ToolHookState::default())
         .manage(mcp::McpState::default())
+}
+
+fn command_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        action_book::get_action_book,
+        action_book::set_action_book_open,
+        action_book::drag_action_book,
+        action_book::reset_action_book,
+        local_action_commands::get_local_actions,
+        local_action_commands::update_local_actions,
+        local_action_commands::list_quick_actions,
+        local_action_commands::run_local_action,
+        local_action_commands::cancel_local_action,
+        local_action_commands::take_local_action_notices,
+        local_action_commands::choose_local_action_path,
+        settings::get_settings,
+        mood::get_mood,
+        settings::save_settings,
+        commands::list_main_session_history,
+        voice_commands::get_voice_runtime,
+        conversation::send_text_message,
+        agent::list_agent_runs,
+        agent::cancel_agent_run,
+        agent::organize_study,
+        voice_commands::start_voice_listening,
+        voice_commands::stop_voice_listening,
+        voice_commands::set_voice_input_mode,
+        voice_commands::begin_shortcut_capture,
+        voice_commands::cancel_shortcut_capture,
+        voice_commands::list_microphone_devices,
+        memory::list_memories,
+        memory::update_memory_document,
+        commands::list_todos,
+        commands::delete_todo,
+        commands::open_app_window,
+        commands::show_pet_menu,
+        settings::toggle_proactive_enabled,
+        settings::toggle_study_enabled,
+        study_commands::get_learning_home,
+        study_commands::dismiss_study_guide,
+        study_commands::list_study_changes,
+        study_commands::apply_study_change,
+        study_commands::undo_study_change,
+        settings::set_pet_outfit,
+        voice_commands::test_voice_output,
+        commands::list_tool_hook_support,
+        commands::write_tool_hook_config,
+        commands::remove_tool_hook_config,
+        commands::test_tool_hook,
+        commands::get_taskbar_apps,
+        commands::get_hardware_stats,
+        commands::get_now_playing,
+        mcp_commands::list_mcp_servers,
+        mcp_commands::add_mcp_server,
+        mcp_commands::update_mcp_server,
+        mcp_commands::remove_mcp_server,
+        mcp_commands::set_mcp_server_enabled,
+        mcp_commands::list_mcp_server_tools,
+        commands::get_usage_stats,
+        study_commands::practice_now,
+        study_commands::list_group_words,
+        study_commands::set_study_group,
+        study_commands::reimport_word_groups,
+        study_commands::answer_quiz,
+        study_commands::dismiss_quiz,
+        study_commands::list_study_history,
+        pet_interaction::set_mouse_passthrough,
+        pet_interaction::get_mouse_passthrough,
+        native_hit_test::update_pet_hit_test_layout
+    ]
+}
+
+pub fn run() {
+    crate::logger::init();
+    let db_path = schema::database_path(&data_dir()).expect("定位本地数据库失败");
+    let mut db = db::open(&db_path).expect("打开本地数据库失败");
+    learning_store::install(&mut db).expect("初始化日语词本失败");
+    log_info!("数据库已打开：{}", db_path.display());
+    let voice_enabled = db::get_settings(&db)
+        .ok()
+        .is_some_and(|settings| settings.voice_output_mode == "gpt_sovits");
+    let (model, asr_env) = config::load();
+    let mcp_servers = db::list_mcp_servers(&db).unwrap_or_default();
+
+    app_builder(db, model, asr_env, &data_dir())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("RoxyDesktopPet")
+                .build(),
+        )
         .setup(move |app| {
             if voice_enabled {
-                let voice_app = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = voice_app.state::<gpt_sovits::GptSoVitsState>();
-                    if let Err(error) = gpt_sovits::ensure(state.inner()).await {
-                        log_error!("GPT-SoVITS startup failed: {error}");
-                    }
-                });
+                voice_commands::start_gpt_sovits(app.handle().clone());
             }
             global_input::start_listener(app.handle().clone());
-            // Pixel click-through is driven by real mouse events, not a polling loop.
+            // 真实鼠标事件驱动透明像素穿透，避免轮询。
             global_input::ensure_hooks();
+            observer::start(app.handle().clone());
             scheduler::start(app.handle().clone());
             fullscreen_watch::start(app.handle().clone());
             usage::init(app.handle());
 
-            // 恢复上次的语音输入方式（持续监听 / 按住说话快捷键）。
-            {
-                let voice_app = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let settings = {
-                        let db_state = voice_app.state::<db::DbState>();
-                        let conn = db_state.0.lock().await;
-                        match db::get_settings(&conn, true) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                log_error!("恢复语音输入设置失败: {e}");
-                                return;
-                            }
-                        }
-                    };
-                    match settings.voice_input_mode.as_str() {
-                        "continuous" => {
-                            let asr_env = voice_app.state::<AsrEnvConfig>();
-                            let pick = |stored: String, env: &String| {
-                                if stored.is_empty() {
-                                    env.clone()
-                                } else {
-                                    stored
-                                }
-                            };
-                            let credentials = crate::asr::XfyunCredentials {
-                                app_id: pick(settings.asr_app_id, &asr_env.app_id),
-                                api_key: pick(settings.asr_api_key, &asr_env.api_key),
-                                api_secret: pick(settings.asr_api_secret, &asr_env.api_secret),
-                            };
-                            if !credentials.is_complete() {
-                                log_warn!("持续语音输入未恢复：讯飞 ASR 凭据不完整");
-                                return;
-                            }
-                            let voice = voice_app.state::<audio::VoiceState>();
-                            if let Err(error) = audio::start(
-                                voice_app.clone(),
-                                voice.inner(),
-                                settings.microphone_device_name.as_deref(),
-                                credentials,
-                            )
-                            .await
-                            {
-                                log_error!("启动时恢复持续语音监听失败: {error}");
-                            } else {
-                                log_info!("已恢复持续语音监听");
-                            }
-                        }
-                        "push_to_talk" => {
-                            if let Ok(binding) = serde_json::from_str::<
-                                crate::global_input::CapturedBinding,
-                            >(&settings.push_to_talk_shortcut)
-                            {
-                                let input = voice_app.state::<global_input::GlobalInputState>();
-                                if let Err(error) =
-                                    global_input::set_binding(input.inner(), binding.tokens)
-                                {
-                                    log_error!("恢复按住说话快捷键失败: {error}");
-                                } else {
-                                    log_info!("已恢复按住说话快捷键");
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                });
-            }
+            let voice_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = voice_commands::restore(&voice_app).await {
+                    log_warn!("恢复语音输入失败：{error}");
+                }
+            });
 
             let hook_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -433,7 +354,7 @@ pub fn run() {
                 let enabled = {
                     let db_state = autostart_app.state::<db::DbState>();
                     let conn = db_state.0.lock().await;
-                    match db::get_settings(&conn, true) {
+                    match db::get_settings(&conn) {
                         Ok(settings) => settings.autostart_enabled,
                         Err(error) => {
                             log_warn!("读取开机自启设置失败：{error}");
@@ -472,14 +393,6 @@ pub fn run() {
             }
 
             if let Some(pet_window) = app.get_webview_window("pet") {
-                if let Err(error) = native_hit_test::install(
-                    &pet_window,
-                    app.state::<native_hit_test::PetHitTestState>()
-                        .inner()
-                        .clone(),
-                ) {
-                    log_error!("安装宠物原生命中测试失败: {error}");
-                }
                 if let Some(position) = load_pet_window_position(&pet_window) {
                     expect_programmatic_pet_move(position);
                     let _ = pet_window.set_position(position);
@@ -490,17 +403,10 @@ pub fn run() {
                         if !consume_programmatic_pet_move(*position) {
                             save_pet_window_position(&position_window, *position);
                         }
+                        action_book::follow_pet(position_window.app_handle());
                     }
                 });
                 let _ = pet_window.show();
-                if let Err(error) = native_hit_test::install(
-                    &pet_window,
-                    app.state::<native_hit_test::PetHitTestState>()
-                        .inner()
-                        .clone(),
-                ) {
-                    log_error!("显示后安装宠物原生命中测试失败: {error}");
-                }
                 pet_window.on_menu_event(|window, event| match event.id.as_ref() {
                     "pet_passthrough" => {
                         let _ = pet_interaction::set(window.app_handle(), false);
@@ -536,7 +442,14 @@ pub fn run() {
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&settings, &history, &toggle, &passthrough, &reset_position, &quit],
+                &[
+                    &settings,
+                    &history,
+                    &toggle,
+                    &passthrough,
+                    &reset_position,
+                    &quit,
+                ],
             )?;
             let tray_icon = app.default_window_icon().cloned();
             let mut tray_builder = TrayIconBuilder::new();
@@ -562,6 +475,7 @@ pub fn run() {
                     "toggle" => {
                         if let Some(w) = app.get_webview_window("pet") {
                             if w.is_visible().unwrap_or(false) {
+                                action_book::close(app);
                                 let _ = w.hide();
                             } else {
                                 let _ = w.show();
@@ -578,6 +492,12 @@ pub fn run() {
                     "quit" => {
                         let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            handle.state::<voice_output::VoiceOutputState>().stop();
+                            let actions = handle
+                                .state::<local_actions::LocalActions>()
+                                .inner()
+                                .clone();
+                            let _ = tokio::task::spawn_blocking(move || actions.shutdown()).await;
                             let voice = handle.state::<gpt_sovits::GptSoVitsState>();
                             gpt_sovits::shutdown(voice.inner()).await;
                             let mcp_state = handle.state::<mcp::McpState>();
@@ -604,57 +524,13 @@ pub fn run() {
                 .build(app)?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_settings,
-            commands::save_settings,
-            commands::list_messages,
-            commands::list_main_session_history,
-            commands::get_runtime_status,
-            commands::send_text_message,
-            commands::start_voice_listening,
-            commands::stop_voice_listening,
-            commands::begin_push_to_talk,
-            commands::end_push_to_talk,
-            commands::set_push_to_talk_shortcut,
-            commands::begin_shortcut_capture,
-            commands::cancel_shortcut_capture,
-            commands::list_microphone_devices,
-            commands::list_memories,
-            commands::list_todos,
-            commands::delete_todo,
-            commands::open_app_window,
-            commands::show_pet_menu,
-            commands::toggle_proactive_enabled,
-            commands::toggle_study_enabled,
-            commands::set_word_mastery,
-            commands::set_pet_outfit,
-            commands::scan_vits_models,
-            commands::test_voice_output,
-            commands::start_gpt_sovits,
-            commands::list_tool_hook_support,
-            commands::write_tool_hook_config,
-            commands::remove_tool_hook_config,
-            commands::test_tool_hook,
-            commands::get_taskbar_apps,
-            commands::get_hardware_stats,
-            commands::get_now_playing,
-            commands::list_mcp_servers,
-            commands::add_mcp_server,
-            commands::update_mcp_server,
-            commands::remove_mcp_server,
-            commands::set_mcp_server_enabled,
-            commands::list_mcp_server_tools,
-            commands::get_usage_stats,
-            commands::list_word_groups,
-            commands::list_group_words,
-            commands::set_study_group,
-            commands::reimport_word_groups,
-            commands::answer_quiz,
-            commands::list_study_history,
-            pet_interaction::set_mouse_passthrough,
-            pet_interaction::get_mouse_passthrough,
-            native_hit_test::update_pet_hit_test_layout
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running RoxyDesktopPet");
+        .invoke_handler(command_handler())
+        .build(tauri::generate_context!())
+        .expect("运行 RoxyDesktopPet 失败")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<action_book::ActionBook>().save();
+                app.state::<local_actions::LocalActions>().shutdown();
+            }
+        });
 }

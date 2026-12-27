@@ -1,0 +1,126 @@
+.study .study-head,
+.study .study-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.study .study-head {
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.study .study-actions {
+  margin-top: 10px;
+}
+.study .study-actions .note {
+  margin: 0;
+}
+.study .study-head h2 {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  margin: 0;
+}
+.study :is(.text-action, .ghost-button, .test-button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.study .text-action {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 5px 0;
+}
+.study .text-action:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.study .danger {
+  color: #923e36;
+}
+.study .small {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.study .edit-area {
+  margin-top: 12px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+}
+.study .edit-area label {
+  margin: 0 0 10px;
+}
+.study .edit-area :is(input, textarea, select) {
+  background: #fffdf9;
+}
+.study .edit-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+  gap: 0 10px;
+}
+.study .dotted-list {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0;
+}
+.study .dotted-list > li {
+  padding: 13px 0;
+  border-top: 1px solid var(--line);
+}
+.study .small-title {
+  font-size: 14px;
+  font-weight: 650;
+}
+.study .muted {
+  color: var(--muted);
+  font-size: 12px;
+}
+.study .notice {
+  margin: 10px 0;
+  border-inline-start: 3px solid #aa6b47;
+  padding: 4px 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.study .note + .ghost-button {
+  margin-top: 12px;
+}
+.study :is(button, input, select, textarea) {
+  scroll-margin-block: 85px;
+}
+.study [lang='ja'] {
+  font-family: 'Yu Gothic UI', 'Meiryo', 'Microsoft YaHei UI', sans-serif;
+}
+.study .details {
+  margin: 8px 0;
+  font-size: 13px;
+}
+.study .details summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+}
+.study .details p {
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+
+.study .lesson-note {
+  margin-top: 14px;
+  padding-left: 12px;
+  border-left: 3px solid #ab7556;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.study .lesson-note .study-head,
+.study .lesson-note p {
+  margin: 0 0 4px;
+}

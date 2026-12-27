@@ -91,10 +91,7 @@ pub fn init() {
         default_hook(info);
     }));
 
-    info(format!(
-        "日志系统已初始化，日志目录：{}",
-        dir.display()
-    ));
+    info(format!("日志系统已初始化，日志目录：{}", dir.display()));
 }
 
 macro_rules! log_info {

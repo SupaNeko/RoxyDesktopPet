@@ -7,20 +7,6 @@ export interface AppSettings {
   api_key_configured: boolean;
   voice_output_enabled: boolean;
   voice_output_mode: 'disabled' | 'gpt_sovits';
-  tts_api_protocol: 'dashscope' | 'openai';
-  tts_api_base_url: string;
-  tts_api_model: string;
-  tts_api_key: string;
-  tts_api_configured: boolean;
-  tts_api_voice: string;
-  tts_api_language: string;
-  vits_model_name: string;
-  vits_model_path: string;
-  vits_speaker_id: string | null;
-  vits_target_language: string;
-  vits_speed: number;
-  vits_emotion_params: string;
-  vits_translate_enabled: boolean;
   microphone_device_name: string | null;
   asr_app_id: string;
   asr_api_key: string;
@@ -30,12 +16,6 @@ export interface AppSettings {
   proactive_min_minutes: number;
   proactive_max_minutes: number;
   proactive_daily_limit: number;
-  qdrant_url: string;
-  embedding_base_url: string;
-  embedding_model: string;
-  embedding_api_key: string;
-  embedding_dimension: number;
-  memory_configured: boolean;
   memory_observer_enabled: boolean;
   memory_observer_interval: number;
   tool_hook_enabled: boolean;
@@ -83,10 +63,11 @@ export interface QuizView {
 
 export interface Message {
   id: string;
+  session: 'main' | 'study';
   role: 'user' | 'assistant' | 'system';
   content: string;
   japanese_text?: string | null;
-  emotion?: string | null;
+  emotion?: PetEmotion | null;
   trigger_type: string;
   created_at: number;
   quiz?: QuizView | null;
@@ -108,11 +89,21 @@ export interface WordGroup {
 
 export interface WordItem {
   id: number;
+  group_id: string;
+  revision: number;
+  example: string;
+  example_zh: string;
+  archived_at: number | null;
+  next_review_at: number | null;
+  last_reviewed_at: number | null;
+  origin: 'builtin' | 'local' | 'xlsx';
+  customized: boolean;
+  mastery_override: Mastery | null;
   word: string;
   kana: string;
   meaning: string;
   /** 后端派生的掌握度键：mastered 已掌握 / shaky 勉强记得 / forgotten 不记得 / unlearned 未学 */
-  mastery: 'mastered' | 'shaky' | 'forgotten' | 'unlearned';
+  mastery: Mastery;
   correct_count: number;
   wrong_count: number;
 }
@@ -147,32 +138,64 @@ export interface StudyHistory {
   quizzes: QuizRecord[];
 }
 
-export interface RuntimeStatus {
-  database_ready: boolean;
-  llm_configured: boolean;
-  vits_status: 'disabled' | 'not_configured' | 'unsupported_gpu' | 'starting' | 'available' | 'error';
-  memory_status: 'not_configured' | 'unavailable' | 'available';
-  microphone_status: 'disabled' | 'listening' | 'error';
-  voice_hardware_status: 'supported' | 'unsupported';
-  voice_hardware_detail: string;
-  voice_gpu: string | null;
+export interface VoiceRuntime {
+  listening: boolean;
+  output: {
+    status:
+      'not_configured' | 'not_started' | 'unsupported_gpu' | 'starting' | 'available' | 'error';
+    detail: string;
+    gpu: string | null;
+  } | null;
 }
 
-export interface VoiceStatus { state: 'disabled' | 'listening' | 'speaking' | 'recognizing' | 'thinking' | 'error'; detail?: string; duration_ms?: number; }
+export interface VoiceStatus {
+  state: 'disabled' | 'listening' | 'speaking' | 'recognizing' | 'thinking' | 'error';
+  detail?: string;
+  duration_ms?: number;
+}
 
-export interface VitsModelInfo { name: string; path: string; language: string | null; speakers: string[]; has_config: boolean; }
+export interface Todo {
+  id: string;
+  title: string;
+  due_at_utc: number;
+  timezone: string;
+  status: string;
+  repeat_interval_minutes: number | null;
+  created_at: number;
+}
 
-export interface Todo { id: string; title: string; due_at_utc: number; timezone: string; status: string; repeat_interval_minutes: number | null; created_at: number; }
+export interface ToolHookStatus {
+  status: 'not_configured' | 'configured' | 'needs_update' | 'error';
+  detail: string;
+}
+export interface ToolHookItemInfo {
+  id: string;
+  label: string;
+  status: string;
+  detail: string;
+}
+export interface ToolHookToolText {
+  fixed_text: string;
+  fixed_voice_text: string;
+}
+export interface ToolHookToolInfo {
+  id: string;
+  name: string;
+  default_fixed_text: string;
+  default_fixed_voice_text: string;
+  items: ToolHookItemInfo[];
+}
 
-export interface ToolHookStatus { status: 'not_configured' | 'configured' | 'needs_update' | 'error'; detail: string; }
-export interface ToolHookItemInfo { id: string; label: string; status: string; detail: string; }
-export interface ToolHookToolText { fixed_text: string; fixed_voice_text: string; }
-export interface ToolHookToolInfo { id: string; name: string; default_fixed_text: string; default_fixed_voice_text: string; items: ToolHookItemInfo[]; }
-
-export interface TaskbarApp { title: string; process_name: string; pid: number; foreground: boolean; }
+export interface TaskbarApp {
+  title: string;
+  process_name: string;
+  pid: number;
+  foreground: boolean;
+}
 
 export type McpTransport = 'stdio' | 'remote';
-export type McpConnectionStatus = 'disabled' | 'connected' | 'pending_restart' | 'error';
+export type McpConnectionStatus =
+  'disabled' | 'connected' | 'connecting' | 'pending_restart' | 'error';
 
 export interface McpServer {
   id: number;
@@ -210,7 +233,10 @@ export interface McpServerRequest {
   config_json?: string;
 }
 
-export interface McpToolInfo { name: string; description: string; }
+export interface McpToolInfo {
+  name: string;
+  description: string;
+}
 
 export interface HardwareStats {
   cpu_usage_percent: number;
@@ -223,7 +249,13 @@ export interface HardwareStats {
   gpu_temperature_celsius: number | null;
 }
 
-export interface NowPlaying { title: string; artist: string; album: string; source_app: string; playing: boolean; }
+export interface NowPlaying {
+  title: string;
+  artist: string;
+  album: string;
+  source_app: string;
+  playing: boolean;
+}
 
 /** 单个分类的 API 消耗汇总（今日 / 累计两段） */
 export interface UsageSummary {
@@ -234,4 +266,186 @@ export interface UsageSummary {
   calls_total: number;
   prompt_total: number;
   completion_total: number;
+}
+
+export type VoiceMode = AppSettings['voice_input_mode'];
+export type PetEmotion =
+  'shy' | 'affectionate' | 'sad' | 'happy' | 'calm' | 'angry' | 'battle' | 'self_deprecating';
+
+export interface Mood {
+  label: string;
+  emotion: PetEmotion;
+  description: string;
+  quiet_until: number;
+  updated_at: number;
+}
+
+export interface MemoryDocument {
+  id: 'profile' | 'preferences' | 'routines' | 'plans' | 'shared';
+  title: string;
+  body: string;
+  revision: number;
+  updated_at: number;
+  source: 'initial' | 'migration' | 'manual' | 'observer';
+}
+
+export interface CapturedBinding {
+  tokens: string[];
+  label: string;
+}
+
+export type AppWindow = 'settings' | 'todos' | 'history' | 'usage';
+
+export interface PetHitTestRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export interface PetHitTestAlphaRun {
+  start: number;
+  end: number;
+}
+export interface PetHitTestLayout {
+  scaleFactor: number;
+  interactive: PetHitTestRect[];
+  pet: {
+    rect: PetHitTestRect;
+    imageWidth: number;
+    imageHeight: number;
+    // 仅切换立绘时传输像素区间，后续调整气泡位置仅更新几何信息。
+    rows?: PetHitTestAlphaRun[][];
+  } | null;
+  contentHeight: number;
+}
+
+export type Mastery = 'mastered' | 'shaky' | 'forgotten' | 'unlearned';
+export type StudyFocus = 'balanced' | 'meaning' | 'spelling' | 'reading';
+export type StudyPace = 'normal' | 'gentle' | 'intensive';
+
+export interface LearningProfile {
+  focus: StudyFocus;
+  pace: StudyPace;
+  daily_new: number;
+  interests: string;
+  notes: string;
+  auto_organize: boolean;
+  revision: number;
+  updated_at: number;
+}
+
+export interface LearningGuide {
+  id: number;
+  run_id: number;
+  created_at: number;
+  observation: string;
+  next_step: string;
+  focus: StudyFocus;
+}
+
+export interface LearningPlan {
+  guide: LearningGuide | null;
+  attempts: number;
+  correct: number;
+  introduced: number;
+  due: number;
+  focus: StudyFocus;
+  reason: string;
+  next: string[];
+}
+
+export type EntryFields = Pick<WordItem, 'word' | 'kana' | 'meaning' | 'example' | 'example_zh'>;
+export type Preferences = Omit<LearningProfile, 'revision' | 'updated_at'>;
+export type StudyEdit =
+  | ({ action: 'add' } & EntryFields)
+  | ({ action: 'edit'; id: number } & Pick<EntryFields, 'meaning' | 'example' | 'example_zh'>)
+  | { action: 'archive' | 'restore'; id: number }
+  | { action: 'mark'; id: number; mastery: Mastery }
+  | ({ action: 'preferences' } & Preferences);
+
+export interface StudyChange {
+  id: number;
+  action: StudyEdit['action'] | 'undo';
+  label: string;
+  source: 'manual' | 'chat' | 'agent' | 'auto' | 'undo';
+  created_at: number;
+  can_undo: boolean;
+  run_id: number | null;
+  before: LearningProfile | WordItem | null;
+  after: LearningProfile | WordItem;
+}
+
+export interface LearningHome {
+  enabled: boolean;
+  profile: LearningProfile;
+  groups: WordGroup[];
+  plan: LearningPlan | null;
+  archived: WordItem[];
+  changes: StudyChange[];
+}
+
+export interface AgentRun {
+  id: number;
+  kind: 'general' | 'external' | 'study' | 'study_auto';
+  session: Message['session'];
+  task: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  summary: string;
+  created_at: number;
+  finished_at: number | null;
+}
+
+// 只有设置窗口能读取完整配置，快捷菜单和气泡分别使用窄化后的公开字段。
+export type LocalActionStatus = 'running' | 'success' | 'failed' | 'cancelled' | 'timedOut';
+
+export interface LocalActionRun {
+  runId: string;
+  status: LocalActionStatus;
+  message: string;
+  exitCode: number | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface ActionBookStatus {
+  available: boolean;
+  open: boolean;
+}
+
+export interface LocalActionDraft {
+  id?: string;
+  icon?: string;
+  name: string;
+  program: string;
+  args: string[];
+  cwd?: string;
+  timeoutSec: number;
+}
+
+export interface LocalAction extends LocalActionDraft {
+  id: string;
+  enabled: boolean;
+  pinned: boolean;
+  lastRun: LocalActionRun | null;
+}
+
+export interface LocalActionSnapshot {
+  revision: number;
+  enabled: boolean;
+  actions: LocalAction[];
+}
+
+export type LocalActionChange =
+  | { type: 'master'; enabled: boolean }
+  | { type: 'save'; draft: LocalActionDraft }
+  | { type: 'trust' | 'disable' | 'remove'; id: string }
+  | { type: 'pin'; id: string; pinned: boolean };
+
+export type ActionPathKind = 'program' | 'directory' | 'argument';
+export type QuickAction = Pick<LocalAction, 'id' | 'name' | 'icon'> & { running: boolean };
+export interface LocalActionNotice {
+  runId: string;
+  name: string;
+  phase: 'started' | 'progress' | 'finished';
+  message: string;
 }

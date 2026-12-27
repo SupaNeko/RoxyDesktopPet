@@ -1,12 +1,12 @@
 {
   "name": "roxydesktoppet",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.7",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1421",
     "build": "vite build",
-    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "check": "svelte-check --config ./svelte.config.js --tsconfig ./tsconfig.json",
     "tauri": "tauri",
     "test": "vitest run"
   },

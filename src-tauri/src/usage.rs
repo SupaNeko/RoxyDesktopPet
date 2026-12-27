@@ -11,11 +11,11 @@ use crate::db::{self, DbState};
 
 /// 语音转文字（讯飞 ASR）
 pub const CAT_ASR: &str = "asr";
-/// 主对话（含对话后工具审计）
+/// 主对话（含本轮工具调用）
 pub const CAT_CHAT: &str = "chat";
 /// 旁路任务代理
 pub const CAT_AGENT: &str = "agent";
-/// 观察者（长期记忆 + 用户偏好总结）
+/// 记忆文档整理
 pub const CAT_OBSERVER: &str = "observer";
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
@@ -43,11 +43,13 @@ pub(crate) fn extract_usage(value: &serde_json::Value) -> (i64, i64) {
     let prompt = usage
         .and_then(|u| u.get("prompt_tokens"))
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let completion = usage
         .and_then(|u| u.get("completion_tokens"))
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     (prompt, completion)
 }
 

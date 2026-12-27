@@ -1,42 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
   "character": "roxy",
   "references": [
-    {
-      "emotion": "shy",
-      "source_emotion": "害羞",
-      "file": "害羞/えっと、ルーデオスさん、その、ありがとうございました.wav",
-      "prompt_text": "えっと、ルーデオスさん、その、ありがとうございました",
-      "prompt_lang": "ja"
-    },
-    {
-      "emotion": "shy",
-      "source_emotion": "害羞",
-      "file": "害羞/そ、そんな呼び方をして、慣れ慣れ思考はありませんか.wav",
-      "prompt_text": "そ、そんな呼び方をして、慣れ慣れ思考はありませんか",
-      "prompt_lang": "ja"
-    },
-    {
-      "emotion": "affectionate",
-      "source_emotion": "撒娇",
-      "file": "撒娇/ルディ、ちょっと背中を貸してもらっていいですか.wav",
-      "prompt_text": "ルディ、ちょっと背中を貸してもらっていいですか",
-      "prompt_lang": "ja"
-    },
-    {
-      "emotion": "sad",
-      "source_emotion": "委屈",
-      "file": "委屈/だって仕方ないじゃないですか好きなんですよ.wav",
-      "prompt_text": "だって仕方ないじゃないですか好きなんですよ",
-      "prompt_lang": "ja"
-    },
-    {
-      "emotion": "happy",
-      "source_emotion": "欣慰",
-      "file": "欣慰/はいそうですねルディ身長大きくなりましたね.wav",
-      "prompt_text": "はいそうですねルディ身長大きくなりましたね",
-      "prompt_lang": "ja"
-    },
     {
       "emotion": "calm",
       "source_emotion": "慵懒",
@@ -45,24 +10,52 @@
       "prompt_lang": "ja"
     },
     {
+      "emotion": "happy",
+      "source_emotion": "欣慰",
+      "file": "欣慰/見てみてください。何やら賑わっているようですね.wav",
+      "prompt_text": "見てみてください。何やら賑わっているようですね。",
+      "prompt_lang": "ja"
+    },
+    {
+      "emotion": "shy",
+      "source_emotion": "害羞",
+      "file": "害羞/それは…だって、恥ずかしいじゃないですか.wav",
+      "prompt_text": "それは…だって、恥ずかしいじゃないですか。",
+      "prompt_lang": "ja"
+    },
+    {
+      "emotion": "affectionate",
+      "source_emotion": "撒娇",
+      "file": "撒娇/もっと簡単な迷宮に、二人で潜ってみませんか.wav",
+      "prompt_text": "もっと簡単な迷宮に、二人で潜ってみませんか？",
+      "prompt_lang": "ja"
+    },
+    {
+      "emotion": "sad",
+      "source_emotion": "委屈",
+      "file": "委屈/誰かが助けてあげないとって、そう思うじゃないですか.wav",
+      "prompt_text": "誰かが助けてあげないとって、そう思うじゃないですか。",
+      "prompt_lang": "ja"
+    },
+    {
       "emotion": "angry",
       "source_emotion": "责备",
-      "file": "责备/もし妊娠でもしてしまったらどうする気なのですかまったく.wav",
-      "prompt_text": "もし妊娠でもしてしまったらどうする気なのですかまったく",
+      "file": "责备/だいたい今は、そんなことにうつつを抜かしている暇はありません.wav",
+      "prompt_text": "だいたい今は、そんなことにうつつを抜かしている暇はありません！",
       "prompt_lang": "ja"
     },
     {
       "emotion": "battle",
       "source_emotion": "战斗",
-      "file": "战斗/ばあ姉よ全てを押し流しあらゆるものを駆逐せよ.wav",
-      "prompt_text": "ばあ姉よ全てを押し流しあらゆるものを駆逐せよ",
+      "file": "战斗/全力で援護します！はい、背中は任せてください.wav",
+      "prompt_text": "全力で援護します！はい、背中は任せてください！",
       "prompt_lang": "ja"
     },
     {
       "emotion": "self_deprecating",
       "source_emotion": "自嘲",
-      "file": "自嘲/なるほど、これは鍛えがいがありそうですね.wav",
-      "prompt_text": "なるほど、これは鍛えがいがありそうですね",
+      "file": "自嘲/私みたいなの、相手にしてくれないのはわかっています。安心してください.wav",
+      "prompt_text": "私みたいなの、相手にしてくれないのはわかっています。安心してください。",
       "prompt_lang": "ja"
     }
   ]

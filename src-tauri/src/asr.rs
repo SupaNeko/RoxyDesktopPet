@@ -53,69 +53,90 @@ pub async fn transcribe(
     if !credentials.is_complete() {
         return Err("尚未配置完整的讯飞 ASR 凭据".into());
     }
+    if samples.is_empty() || samples.len() > 60 * 16_000 {
+        return Err("语音片段为空或超过 60 秒".into());
+    }
     let url = auth_url(&credentials)?;
-    let (socket, _) = connect_async(url.as_str())
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(8), connect_async(url.as_str()))
         .await
-        .map_err(|e| format!("连接讯飞 ASR 失败：{e}"))?;
-    // WebSocket 会话建立即计为一次 ASR 调用。
+        .map_err(|_| "连接讯飞 ASR 超时")?
+        .map_err(|_| "连接讯飞 ASR 失败，请检查网络和凭据")?;
     crate::usage::record(crate::usage::CAT_ASR, 0, 0).await;
     let (mut write, mut read) = socket.split();
-    let pcm: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
-    let chunks: Vec<&[u8]> = pcm.chunks(1280).collect();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let status = if index == 0 { 0 } else { 1 };
-        let mut payload = serde_json::json!({
-            "data": {"status": status, "format": "audio/L16;rate=16000", "encoding": "raw", "audio": STANDARD.encode(chunk)}
-        });
-        if index == 0 {
-            payload["common"] = serde_json::json!({"app_id": credentials.app_id});
-            payload["business"] = serde_json::json!({
-                "language": "zh_cn", "domain": "iat", "accent": "mandarin", "ptt": 1, "rlang": "zh-cn"
+    let duration = Duration::from_millis(samples.len() as u64 / 16);
+    let upload = async {
+        let mut clock = tokio::time::interval(Duration::from_millis(40));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut pcm = Vec::with_capacity(1280);
+        for (index, chunk) in samples.chunks(640).enumerate() {
+            clock.tick().await;
+            pcm.clear();
+            pcm.extend(chunk.iter().flat_map(|sample| sample.to_le_bytes()));
+            let mut payload = serde_json::json!({
+                "data":{"status":u8::from(index!=0),"format":"audio/L16;rate=16000","encoding":"raw","audio":STANDARD.encode(&pcm)}
             });
+            if index == 0 {
+                payload["common"] = serde_json::json!({"app_id":credentials.app_id});
+                payload["business"] = serde_json::json!({
+                    "language":"zh_cn","domain":"iat","accent":"mandarin","ptt":1,"rlang":"zh-cn"
+                });
+            }
+            write
+                .send(Message::Text(payload.to_string().into()))
+                .await
+                .map_err(|_| "上传语音失败")?;
         }
+        let finish = serde_json::json!({"data":{"status":2,"format":"audio/L16;rate=16000","encoding":"raw","audio":""}});
         write
-            .send(Message::Text(payload.to_string().into()))
+            .send(Message::Text(finish.to_string().into()))
             .await
-            .map_err(|e| format!("上传语音失败：{e}"))?;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    write.send(Message::Text(serde_json::json!({
-        "data": {"status": 2, "format": "audio/L16;rate=16000", "encoding": "raw", "audio": ""}
-    }).to_string().into())).await.map_err(|e| format!("结束语音上传失败：{e}"))?;
-
-    let mut text = String::new();
-    while let Some(message) = read.next().await {
-        let message = message.map_err(|e| format!("接收讯飞结果失败：{e}"))?;
-        let Message::Text(raw) = message else {
-            continue;
-        };
-        let value: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("讯飞结果格式错误：{e}"))?;
-        let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 0 {
-            let message = value
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("未知错误");
-            return Err(format!("讯飞 ASR 错误 {code}：{message}"));
-        }
-        if let Some(words) = value.pointer("/data/result/ws").and_then(Value::as_array) {
-            for word in words {
-                if let Some(value) = word.pointer("/cw/0/w").and_then(Value::as_str) {
-                    text.push_str(value);
+            .map_err(|_| "结束语音上传失败".to_string())
+    };
+    let receive = async {
+        let mut text = String::new();
+        while let Some(message) = read.next().await {
+            let Message::Text(raw) = message.map_err(|_| "接收讯飞结果失败")? else {
+                continue;
+            };
+            if append_result(&mut text, &raw)? {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err("讯飞没有识别出文字".into());
                 }
+                return Ok(text.to_string());
             }
         }
-        if value.pointer("/data/status").and_then(Value::as_i64) == Some(2) {
-            break;
+        Err("听写中断，未收到完整结果".into())
+    };
+    // 边上传边读，服务端提前报错时立刻停止发送。超时后释放录音处理状态。
+    tokio::time::timeout(duration + Duration::from_secs(15), async {
+        tokio::pin!(receive);
+        tokio::select! {
+            result=&mut receive=>result,
+            sent=upload=>{sent?;receive.await}
+        }
+    })
+    .await
+    .map_err(|_| "讯飞听写超时，请重试".to_string())?
+}
+
+fn append_result(text: &mut String, raw: &str) -> Result<bool, String> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "讯飞结果格式错误")?;
+    let code = value
+        .get("code")
+        .and_then(Value::as_i64)
+        .ok_or("讯飞结果缺少状态码")?;
+    if code != 0 {
+        return Err(format!("讯飞 ASR 错误，状态码 {code}"));
+    }
+    if let Some(words) = value.pointer("/data/result/ws").and_then(Value::as_array) {
+        for word in words {
+            if let Some(value) = word.pointer("/cw/0/w").and_then(Value::as_str) {
+                text.push_str(value);
+            }
         }
     }
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        Err("讯飞没有识别出文字".into())
-    } else {
-        Ok(text)
-    }
+    Ok(value.pointer("/data/status").and_then(Value::as_i64) == Some(2))
 }
 
 #[cfg(test)]
@@ -134,8 +155,26 @@ mod tests {
         assert!(!url.contains("secret"));
     }
 
+    #[test]
+    fn commits_only_the_final_transcript_and_does_not_echo_provider_errors() {
+        let mut text = String::new();
+        assert!(!append_result(
+            &mut text,
+            r#"{"code":0,"data":{"status":1,"result":{"ws":[{"cw":[{"w":"你"},{"w":"里"}]}]}}}"#
+        )
+        .unwrap());
+        assert!(append_result(
+            &mut text,
+            r#"{"code":0,"data":{"status":2,"result":{"ws":[{"cw":[{"w":"好"}]}]}}}"#
+        )
+        .unwrap());
+        assert_eq!(text, "你好");
+        let error = append_result(&mut text, r#"{"code":42,"message":"private"}"#).unwrap_err();
+        assert!(error.contains("42") && !error.contains("private"));
+    }
+
     #[tokio::test]
-    #[ignore = "requires real XFYUN credentials and network"]
+    #[ignore = "需要实际的讯飞凭据和网络连接"]
     async fn live_credentials_can_reach_xfyun() {
         let credentials = XfyunCredentials {
             app_id: std::env::var("XFYUN_ASR_APP_ID").unwrap(),
