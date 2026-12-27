@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { inTauri } from './api';
-import type { CapturedBinding, Message, Mood, Todo, VoiceMode, VoiceStatus } from './types';
+import type { PetDrop } from './petPosture';
+import type { CapturedBinding, Message, Mood, PetHead, Todo, VoiceMode, VoiceStatus } from './types';
 
 interface AppEvents {
   'assistant-message': Message;
@@ -10,6 +11,7 @@ interface AppEvents {
   'local-action-notices': void;
   'voice-transcript': void;
   'voice-status': VoiceStatus;
+  'pet-playback': { id: string; playing: boolean };
   'voice-input-mode-changed': VoiceMode;
   'shortcut-capture-preview': CapturedBinding;
   'shortcut-captured': CapturedBinding;
@@ -20,7 +22,12 @@ interface AppEvents {
   'study-quiz-closed': string;
   'agent-runs-changed': void;
   'pet-outfit-changed': string;
+  'pet-head-changed': PetHead;
   'pet-hover-changed': boolean;
+  'pet-dragged': void;
+  'pet-tapped': void;
+  'pet-position-reset': void;
+  'pet-dropped': PetDrop;
   'mouse-passthrough-changed': boolean;
   'todo-created': Todo;
   'todos-changed': void;

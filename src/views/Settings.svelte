@@ -56,6 +56,7 @@
     events.on('study-enabled-changed', (value) => (settings.study_enabled = value));
     events.on('voice-input-mode-changed', (value) => (settings.voice_input_mode = value));
     events.on('pet-outfit-changed', (value) => (settings.pet_outfit = value));
+    events.on('pet-head-changed', (value) => (settings.pet_head = value));
     const stop = onWindowActive(load);
     return () => {
       stop();

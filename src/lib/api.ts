@@ -21,6 +21,7 @@ import type {
   Mood,
   NowPlaying,
   PetEmotion,
+  PetHead,
   PetHitTestLayout,
   QuizAnswerResult,
   VoiceRuntime,
@@ -40,6 +41,12 @@ const preview = () => import('./preview');
 
 export async function getSettings(): Promise<AppSettings> {
   return inTauri() ? invoke('get_settings') : { ...(await preview()).settings };
+}
+
+export async function setPetHead(head: PetHead): Promise<PetHead> {
+  if (inTauri()) return invoke('set_pet_head', { head });
+  const { settings } = await preview();
+  return (settings.pet_head = head);
 }
 
 export async function saveSettings(request: AppSettings): Promise<AppSettings> {
@@ -148,6 +155,10 @@ export async function setMousePassthrough(enabled: boolean): Promise<void> {
 }
 export async function getMousePassthrough(): Promise<boolean> {
   return inTauri() ? invoke('get_mouse_passthrough') : false;
+}
+
+export async function petAtTaskbar(): Promise<boolean> {
+  return inTauri() ? invoke('pet_at_taskbar') : false;
 }
 
 export async function updatePetHitTestLayout(request: PetHitTestLayout): Promise<void> {

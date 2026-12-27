@@ -1,6 +1,6 @@
 [package]
 name = "roxydesktoppet"
-version = "0.1.7"
+version = "0.1.11"
 description = "A local-first Windows AI desktop companion"
 edition = "2021"
 rust-version = "1.80"

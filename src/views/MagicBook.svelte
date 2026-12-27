@@ -77,7 +77,7 @@
     aria-haspopup="dialog"
     title={open ? '合上魔法书' : '魔法书 · 快捷动作'}
     style:left={'min(calc(50% + ' + Math.round(76 * scale + 7) + 'px), calc(100% - 62px))'}
-    style:bottom={offset + 'px'}
+    style:bottom={'var(--book-bottom, ' + offset + 'px)'}
     onclick={() => reveal(!open)}
   >
     <span class="floating" aria-hidden="true">

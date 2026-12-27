@@ -219,7 +219,29 @@ async fn gpt_sovits_tts(
     // 队列有界。被取消时发送端立即释放；阻塞播放器也会收到停止信号。
     let (tx, rx) = mpsc::channel(8);
     let task = playback.clone();
-    let player = tokio::task::spawn_blocking(move || play_pcm_stream(rx, &task));
+    let handle = app.clone();
+    let id = message.id.clone();
+    let player = tokio::task::spawn_blocking(move || {
+        // 只报告首批音频入队和播放结束，不将麦克风活动或合成等待误当成桌宠说话。
+        let notify = |playing: bool| {
+            let _ = handle.emit_to(
+                "pet",
+                "pet-playback",
+                serde_json::json!({ "id": id, "playing": playing }),
+            );
+        };
+        let mut started = false;
+        let result = play_pcm_stream(rx, &task, || {
+            if !task.stale() {
+                started = true;
+                notify(true);
+            }
+        });
+        if started {
+            notify(false);
+        }
+        result
+    });
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -254,12 +276,17 @@ async fn gpt_sovits_tts(
 /// 消费 GPT-SoVITS 流式 WAV 字节流并实时播放（在阻塞线程中运行）。
 /// 先解析 WAV 头拿采样率/声道，之后的裸 PCM 累积到预缓冲量才开始播，
 /// 降低合成速度波动导致的断流卡顿。
-fn play_pcm_stream(mut rx: mpsc::Receiver<Vec<u8>>, playback: &Playback) -> Result<(), String> {
+fn play_pcm_stream(
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    playback: &Playback,
+    on_start: impl FnOnce(),
+) -> Result<(), String> {
     const PREBUFFER_MS: usize = 300;
     let mut header_buf: Vec<u8> = Vec::new();
     let mut format: Option<(u32, u16)> = None; // (采样率, 声道数)
     let mut prebuffer_bytes = 0usize;
     let mut pending_pcm: Vec<u8> = Vec::new();
+    let mut first_audio = Some(on_start);
     let mut output: Option<(rodio::OutputStream, std::sync::Arc<rodio::Sink>)> = None;
 
     while let Some(chunk) = rx.blocking_recv() {
@@ -302,6 +329,9 @@ fn play_pcm_stream(mut rx: mpsc::Receiver<Vec<u8>>, playback: &Playback) -> Resu
         }
         if let Some((_, sink)) = &output {
             flush_pcm(sink, &mut pending_pcm, sample_rate, channels);
+            if let Some(start) = first_audio.take() {
+                start();
+            }
         }
     }
 
@@ -319,6 +349,9 @@ fn play_pcm_stream(mut rx: mpsc::Receiver<Vec<u8>>, playback: &Playback) -> Resu
     }
     if let Some((_, sink)) = &output {
         flush_pcm(sink, &mut pending_pcm, sample_rate, channels);
+        if let Some(start) = first_audio.filter(|_| !sink.empty()) {
+            start();
+        }
         // 等待播完，期间响应打断。
         while !sink.empty() {
             if playback.stale() {

@@ -1,0 +1,24 @@
+{
+  "standingMinutes": [20, 40],
+  "spellMinutes": [6, 12],
+  "seatedMinutes": [15, 30],
+  "taskbar": {
+    "abovePx": 32,
+    "overlapPx": 40,
+    "settleMs": 50,
+    "minDepthPx": 8
+  },
+  "peek": {
+    "chance": 0.5,
+    "sinkMs": 620,
+    "blinkSeconds": [2.6, 6.2],
+    "raisedSeconds": [20, 40],
+    "textMsPerChar": 180,
+    "textMs": [2400, 12000]
+  },
+  "transitions": {
+    "seated": { "clip": "sit", "speed": 1.15 },
+    "standing": { "clip": "stand", "speed": 1 },
+    "peeking": { "clip": "peek", "speed": 1 }
+  }
+}

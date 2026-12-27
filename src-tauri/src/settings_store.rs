@@ -1,6 +1,28 @@
 //! 按列名读写同一组配置；显示状态由运行时推导，旧版本遗留列原样保留。
 use crate::db::{self, AppSettings};
+use crate::settings::PetHead;
+use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{params, Connection};
+
+impl FromSql for PetHead {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Ok(match value.as_str()? {
+            "bare" => Self::Bare,
+            "cat" => Self::Cat,
+            _ => Self::Hat,
+        })
+    }
+}
+
+impl ToSql for PetHead {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(match self {
+            Self::Hat => "hat",
+            Self::Bare => "bare",
+            Self::Cat => "cat",
+        }))
+    }
+}
 
 // 只有基础类型直接映射。JSON 字段在同一处显式编解码，字段顺序不影响已有数据库。
 macro_rules! settings_columns {
@@ -70,6 +92,7 @@ settings_columns!(
     push_to_talk_shortcut,
     pet_show_on_fullscreen,
     pet_outfit,
+    pet_head,
     search_provider,
     search_api_key,
     search_base_url,
@@ -118,5 +141,13 @@ pub fn set_pet_outfit(conn: &Connection, outfit: &str) -> rusqlite::Result<()> {
         "UPDATE app_settings SET pet_outfit=? WHERE id=1",
         params![outfit],
     )?;
+    Ok(())
+}
+
+pub fn set_pet_head(conn: &Connection, head: PetHead) -> rusqlite::Result<()> {
+    let changed = conn.execute("UPDATE app_settings SET pet_head=? WHERE id=1", [head])?;
+    if changed != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(())
 }

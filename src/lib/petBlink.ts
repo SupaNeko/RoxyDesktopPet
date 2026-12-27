@@ -194,3 +194,75 @@ export function drawLids(ctx: CanvasRenderingContext2D, emotion: PetEmotion, fra
     ctx.restore();
   });
 }
+
+// 抱膝时头向一侧偏，眼角、睫毛和刘海都按坐姿末帧的 640 × 640 坐标单独标定。
+// 轮廓只覆盖眼睛，不改动眉毛、鼻尖和两侧头发。
+const seatedEyes = [
+  {
+    outline: 'M210 339 L216 333 L222 331 L226 328 Q244 320 251 329 L250 344 Q247 356 228 352 Q216 350 212 342Z',
+    open: [212, 340, 232, 326, 249, 329],
+    shut: [216, 341, 232, 350, 248, 337],
+    bottom: 352,
+  },
+  {
+    outline: 'M317 313 L314 320 Q313 334 301 338 Q283 344 279 326 Q280 312 302 310 L311 310Z',
+    open: [315, 314, 294, 310, 281, 323],
+    shut: [311, 321, 299, 335, 282, 328],
+    bottom: 339,
+  },
+];
+
+export function drawSeatedLids(ctx: CanvasRenderingContext2D, frame: LidFrame) {
+  if (!frame) return;
+  const t = [0, 0.27, 0.54, 0.81, 1][frame];
+  for (const eye of seatedEyes) {
+    const [x, y, cx, cy, endX, endY] = eye.open.map((a, i) => a + (eye.shut[i] - a) * t);
+    const side = Math.sign(endX - x);
+    const skin = ctx.createLinearGradient(0, eye.bottom - 26, 0, eye.bottom + 2);
+    skin.addColorStop(0, '#ffdec9');
+    skin.addColorStop(0.62, '#ffdcc6');
+    skin.addColorStop(1, '#ffe1cc');
+    ctx.save();
+    ctx.clip(new Path2D(eye.outline));
+    ctx.fillStyle = skin;
+    if (frame === 4) ctx.fillRect(208, 309, 112, 46);
+    else {
+      ctx.beginPath();
+      ctx.moveTo(x - 8 * side, 309);
+      ctx.lineTo(x - 8 * side, y + 12);
+      ctx.lineTo(x, y);
+      ctx.quadraticCurveTo(cx, cy, endX, endY);
+      ctx.lineTo(endX + 5 * side, endY + 6);
+      ctx.lineTo(endX + 5 * side, 309);
+      ctx.fill();
+      const lower = eye.bottom - 9 * t * t;
+      ctx.beginPath();
+      ctx.moveTo(x - 5 * side, lower - 6);
+      ctx.quadraticCurveTo(cx, lower + 7, endX + 5 * side, lower - 7);
+      ctx.lineTo(endX + 5 * side, 355);
+      ctx.lineTo(x - 5 * side, 355);
+      ctx.fill();
+    }
+    // 擦掉睫毛与鬓发交叠处时补回脸侧的发丝，避免闭眼后肤色溢到蓝色头发上。
+    const hair = new Path2D(
+      side > 0
+        ? 'M207 324 Q210 338 215 346 L205 349Z'
+        : 'M307 306 Q317 317 312 329 L323 329 L323 306Z',
+    );
+    ctx.fillStyle = side > 0 ? '#6686dc' : '#5674d2';
+    ctx.strokeStyle = '#342238';
+    ctx.lineWidth = 1.15;
+    ctx.fill(hair);
+    ctx.stroke(hair);
+    ctx.restore();
+    const lash = 5.3 - t * 2.4;
+    ctx.fillStyle = '#311916';
+    ctx.beginPath();
+    ctx.moveTo(x - side * 2.6, y - 1.6);
+    ctx.lineTo(x + side * 1.6, y - 0.6);
+    ctx.quadraticCurveTo(cx, cy - lash, endX, endY);
+    ctx.quadraticCurveTo(cx, cy + lash, x + side * 1.8, y + 1.6);
+    ctx.closePath();
+    ctx.fill();
+  }
+}

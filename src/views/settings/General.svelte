@@ -1,11 +1,19 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getHardwareStats, getNowPlaying, getTaskbarApps, getMood } from '../../lib/api';
+  import {
+    getHardwareStats,
+    getNowPlaying,
+    getTaskbarApps,
+    getMood,
+    setPetHead,
+  } from '../../lib/api';
   import { subscriptionScope, latestRead } from '../../lib/events';
   import { formatDue, errorText } from '../../lib/format';
   import { displaySetting, displayValue } from '../../lib/settings';
   import { petImage } from '../../lib/petLayout';
-  import type { AppSettings, Mood } from '../../lib/types';
+  import { attachHead, barePortrait, loadHeads, standingHead } from '../../lib/petHead';
+  import type { AppSettings, Mood, PetHead } from '../../lib/types';
+  import HeadPicker from '../HeadPicker.svelte';
 
   let {
     settings = $bindable(),
@@ -21,6 +29,41 @@
   let petImageSize = $state(displaySetting('petImageSize'));
   let mood = $state<Mood | null>(null);
   let moodError = $state('');
+  let changingHead = $state(false);
+  let portrait: HTMLCanvasElement;
+  async function chooseHead(value: PetHead) {
+    if (changingHead) return;
+    changingHead = true;
+    try {
+      settings.pet_head = await setPetHead(value);
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      changingHead = false;
+    }
+  }
+  $effect(() => {
+    const image = new Image();
+    image.src = petImage(settings.pet_outfit, mood?.emotion ?? 'calm');
+    const head = settings.pet_head;
+    let cancelled = false;
+    void Promise.all([image.decode(), head === 'hat' ? undefined : loadHeads()])
+      .then(() => {
+        if (cancelled) return;
+        const ctx = portrait.getContext('2d')!;
+        const { width, height } = portrait;
+        ctx.clearRect(0, 0, width, height);
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(head === 'hat' ? image : barePortrait(image), 0, 0, width, height);
+        if (head === 'cat') attachHead(ctx, head, standingHead(width, height, 0));
+      })
+      .catch(() => {
+        if (!cancelled) moodError = '立绘预览加载失败';
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
   const refresh = latestRead(
     getMood,
     (data) => {
@@ -92,12 +135,7 @@
 <svelte:window onfocus={refresh} />
 <section>
   <div class="mood">
-    <img
-      src={petImage(settings.pet_outfit, mood?.emotion ?? 'calm')}
-      alt=""
-      width="68"
-      height="76"
-    />
+    <canvas bind:this={portrait} aria-hidden="true" width="214" height="294"></canvas>
     <div>
       <h2>洛琪希{mood ? ' · ' + mood.label : ''}</h2>
       <p class="note">{moodError || mood?.description || '正在读取心情…'}</p>
@@ -106,6 +144,11 @@
         </p>{/if}
     </div>
   </div>
+  <p class="head-label">桌宠头型（即时生效）</p>
+  <HeadPicker current={settings.pet_head} select={chooseHead} disabled={changingHead} />
+  {#if settings.pet_head === 'cat'}
+    <p class="note">双耳会一起轻摆。单击洛琪希时向外张，开始回复时向内收。</p>
+  {/if}
   <label>如何称呼你<input bind:value={settings.user_name} /></label>
   <label
     >角色图片大小（即时生效） <span class="range-value">{petImageSize}%</span><input
@@ -339,8 +382,16 @@
   .mood p {
     margin-top: 4px;
   }
-  .mood img {
+  .mood canvas {
     object-fit: contain;
+    width: 68px;
+    height: 76px;
+    flex-shrink: 0;
+  }
+  .head-label {
+    margin: 0 0 6px;
+    color: #51463c;
+    font-size: 13px;
   }
   .system-preview {
     white-space: pre-wrap;

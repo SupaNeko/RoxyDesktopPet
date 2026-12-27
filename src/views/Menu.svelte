@@ -1,5 +1,6 @@
 <script lang="ts">
   import ActionIcon from './ActionIcon.svelte';
+  import HeadPicker from './HeadPicker.svelte';
   import { onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { LogicalSize } from '@tauri-apps/api/dpi';
@@ -23,18 +24,20 @@
     listQuickActions,
     runLocalAction,
     setMousePassthrough,
+    setPetHead,
     setVoiceInputMode,
     toggleProactiveEnabled,
     toggleStudyEnabled,
   } from '../lib/api';
   import { latestRead, subscriptionScope } from '../lib/events';
   import { errorText } from '../lib/format';
-  import type { AppWindow, VoiceMode, QuickAction } from '../lib/types';
+  import type { AppWindow, VoiceMode, QuickAction, PetHead } from '../lib/types';
 
   let menu: HTMLElement;
   let voiceInputMode = $state<VoiceMode>('disabled');
   let proactive = $state(false);
   let study = $state(false);
+  let head = $state<PetHead>('hat');
   let error = $state('');
   let busy = $state(false);
   let request = 0;
@@ -104,6 +107,7 @@
       voiceInputMode = s.voice_input_mode;
       proactive = s.proactive_enabled;
       study = s.study_enabled;
+      head = s.pet_head;
     } catch (e) {
       fail(e);
     }
@@ -114,6 +118,7 @@
     events.on('voice-input-mode-changed', (v) => (voiceInputMode = v));
     events.on('proactive-enabled-changed', (v) => (proactive = v));
     events.on('study-enabled-changed', (v) => (study = v));
+    events.on('pet-head-changed', (v) => (head = v));
     const observer = new ResizeObserver(resize);
     observer.observe(menu);
     refreshMenu();
@@ -155,6 +160,11 @@
       study = await toggleStudyEnabled();
     });
   }
+  function chooseHead(value: PetHead) {
+    return run(async () => {
+      head = await setPetHead(value);
+    });
+  }
   function enablePassthroughFromMenu() {
     return run(() => setMousePassthrough(true), true);
   }
@@ -192,6 +202,8 @@
       </div>
       {#if started}<p class="started" role="status">{started}</p>{/if}
     {:else}
+      <HeadPicker compact current={head} select={chooseHead} disabled={busy} />
+      <hr />
       <button disabled={busy} onclick={cycleVoiceInputMode}
         ><Mic size={15} /><span>语音输入</span><em
           >{voiceInputMode === 'disabled'

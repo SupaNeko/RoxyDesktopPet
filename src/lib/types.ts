@@ -1,3 +1,5 @@
+export type PetHead = 'hat' | 'bare' | 'cat';
+
 export interface AppSettings {
   pet_name: string;
   persona: string;
@@ -37,6 +39,7 @@ export interface AppSettings {
   push_to_talk_shortcut: string;
   pet_show_on_fullscreen: boolean;
   pet_outfit: string;
+  pet_head: PetHead;
   search_provider: '' | 'bocha' | 'tavily';
   search_api_key: string;
   search_base_url: string;
@@ -328,12 +331,13 @@ export interface PetHitTestAlphaRun {
 }
 export interface PetHitTestLayout {
   scaleFactor: number;
+  anchorY: number;
   interactive: PetHitTestRect[];
   pet: {
     rect: PetHitTestRect;
     imageWidth: number;
     imageHeight: number;
-    // 仅切换立绘时传输像素区间，后续调整气泡位置仅更新几何信息。
+    // 显示轮廓改变时传输像素区间，调整气泡位置或眨眼复用已有蒙版。
     rows?: PetHitTestAlphaRun[][];
   } | null;
   contentHeight: number;

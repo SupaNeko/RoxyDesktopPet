@@ -41,6 +41,7 @@ export function createSettings(): AppSettings {
     push_to_talk_shortcut: '',
     pet_show_on_fullscreen: true,
     pet_outfit: 'default',
+    pet_head: 'hat',
     search_provider: '',
     search_api_key: '',
     search_base_url: '',

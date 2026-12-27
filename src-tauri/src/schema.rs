@@ -96,6 +96,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             "push_to_talk_shortcut TEXT NOT NULL DEFAULT ''",
             "pet_show_on_fullscreen INTEGER NOT NULL DEFAULT 1",
             "pet_outfit TEXT NOT NULL DEFAULT 'default'",
+            "pet_head TEXT NOT NULL DEFAULT 'hat' CHECK (pet_head IN ('hat','bare','cat'))",
             "search_provider TEXT NOT NULL DEFAULT ''",
             "search_api_key TEXT NOT NULL DEFAULT ''",
             "search_base_url TEXT NOT NULL DEFAULT ''",

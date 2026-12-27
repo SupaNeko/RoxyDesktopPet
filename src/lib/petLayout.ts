@@ -1,8 +1,7 @@
 import { inTauri, updatePetHitTestLayout } from './api';
 import type { PetEmotion, PetHitTestAlphaRun, PetHitTestRect } from './types';
 
-// 服装注册表：新增服装时在这里追加一项即可。images 按表情提供差分图片；
-// 没有表情差分的服装只需提供 calm，其它表情会自动回退到 calm。
+// 这里只登记静态立绘，缺失表情会回退到 calm。全动作换装还需要对应的图集和标定。
 interface PetOutfit {
   id: string;
   name: string;
@@ -23,8 +22,6 @@ const petOutfits: PetOutfit[] = [
       self_deprecating: '/roxy-self_deprecating.png',
     },
   },
-  // 后续新增服装时，把图片放入 public/ 后在此处追加一项即可，例如：
-  // { id: 'dress', name: '连衣裙', images: { calm: '/roxy-dress.png' } }
 ];
 
 export function petImage(outfitId: string, emotion: PetEmotion): string {
@@ -81,20 +78,21 @@ function readMask(img: HTMLImageElement) {
   };
 }
 
-// 每张立绘只解析一次，缓存紧凑区间，不长期持有整张 RGBA 像素缓冲。
-export function observePetLayout(root: HTMLElement, pet: HTMLButtonElement, img: HTMLImageElement) {
-  if (!inTauri()) return () => {};
+// 静态图按资源缓存，呼吸帧按像素对象弱引用缓存。动作结束后不持有整套过渡帧。
+export function observePetLayout(root: HTMLElement, img: HTMLImageElement, canvas: HTMLCanvasElement) {
+  if (!inTauri()) return { publish: () => {}, dispose: () => {} };
   const cache = new Map<string, ReturnType<typeof readMask>>();
+  const motions = new WeakMap<ImageData, ReturnType<typeof readMask>>();
+  let visible: ReturnType<typeof readMask> | undefined;
   let previous = '';
   let previousMask: ReturnType<typeof readMask> | undefined;
-  let frame = 0;
   let sending = false;
   let pending = false;
   let closed = false;
 
   async function sync() {
     const source = img.currentSrc || img.src;
-    let mask = cache.get(source);
+    let mask = visible ?? cache.get(source);
     if (!mask && img.complete && img.naturalWidth) {
       try {
         mask = readMask(img);
@@ -103,14 +101,18 @@ export function observePetLayout(root: HTMLElement, pet: HTMLButtonElement, img:
         /* 读取失败时保留按钮矩形，仍可操作。 */
       }
     }
+    const { left, top } = root.getBoundingClientRect();
+    const standing = img.getBoundingClientRect();
+    // 立绘保持原位且只改变透明度。即使下沉到全透明的一帧，脚底参考线仍然存在。
+    const anchorY = standing.bottom - top;
+    const bounds = visible ? canvas.getBoundingClientRect() : standing;
     const box = {
-      x: pet.offsetLeft,
-      y: pet.offsetTop,
-      width: pet.offsetWidth,
-      height: pet.offsetHeight,
+      x: bounds.left - left,
+      y: bounds.top - top,
+      width: bounds.width,
+      height: bounds.height,
     };
     const rect = mask ? containImage(box, mask.imageWidth, mask.imageHeight) : box;
-    const { left, top } = root.getBoundingClientRect();
     const interactive = Array.from(
       root.querySelectorAll<HTMLElement>('[data-interactive]'),
       (el) => {
@@ -139,11 +141,13 @@ export function observePetLayout(root: HTMLElement, pet: HTMLButtonElement, img:
       interactive,
       rect,
       contentHeight,
+      anchorY,
       scaleFactor,
     });
-    if (key === previous) return;
+    if (key === previous && previousMask === mask) return;
     await updatePetHitTestLayout({
       scaleFactor,
+      anchorY,
       contentHeight,
       interactive,
       pet: mask
@@ -158,29 +162,36 @@ export function observePetLayout(root: HTMLElement, pet: HTMLButtonElement, img:
     previousMask = mask;
     previous = key;
   }
-  function queue() {
-    if (closed || frame) return;
-    if (sending) {
-      pending = true;
-      return;
+  function publish(pixels?: ImageData) {
+    if (closed) return;
+    let mask = pixels && motions.get(pixels);
+    if (pixels && !mask) {
+      mask = { imageWidth: pixels.width, imageHeight: pixels.height, rows: alphaRuns(pixels) };
+      motions.set(pixels, mask);
     }
-    frame = requestAnimationFrame(async () => {
-      frame = 0;
-      sending = true;
-      try {
-        await sync();
-      } catch {
-        previousMask = undefined;
-        previous = '';
-        console.warn('同步桌宠命中区域失败');
-      } finally {
-        sending = false;
-        if (pending) {
-          pending = false;
-          queue();
-        }
-      }
-    });
+    if (visible !== mask || !mask) queue();
+    visible = mask;
+  }
+  // 在本次绘制后立即发送。IPC 尚未返回时只保留最新轮廓，不排队重放过期帧。
+  function queue() {
+    if (closed || pending) return;
+    pending = true;
+    if (!sending) queueMicrotask(flush);
+  }
+  async function flush() {
+    if (closed) return;
+    sending = true;
+    pending = false;
+    try {
+      await sync();
+    } catch {
+      previousMask = undefined;
+      previous = '';
+      console.warn('同步桌宠命中区域失败');
+    } finally {
+      sending = false;
+      if (pending) queueMicrotask(flush);
+    }
   }
   const sizes = new ResizeObserver(queue);
   function observeChildren() {
@@ -191,15 +202,18 @@ export function observePetLayout(root: HTMLElement, pet: HTMLButtonElement, img:
   }
   const mutations = new MutationObserver(observeChildren);
   mutations.observe(root, { childList: true });
+  mutations.observe(canvas, { attributes: true, attributeFilter: ['data-pose'] });
   img.addEventListener('load', queue);
   window.addEventListener('resize', queue);
   observeChildren();
-  return () => {
-    closed = true;
-    cancelAnimationFrame(frame);
-    sizes.disconnect();
-    mutations.disconnect();
-    img.removeEventListener('load', queue);
-    window.removeEventListener('resize', queue);
+  return {
+    publish,
+    dispose() {
+      closed = true;
+      sizes.disconnect();
+      mutations.disconnect();
+      img.removeEventListener('load', queue);
+      window.removeEventListener('resize', queue);
+    },
   };
 }

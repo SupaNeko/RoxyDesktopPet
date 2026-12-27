@@ -14,7 +14,13 @@ import type {
 
 export let settings = createSettings();
 export function save(value: AppSettings): AppSettings {
-  settings = { ...value, asr_api_key: '', asr_api_secret: '', search_api_key: '' };
+  settings = {
+    ...value,
+    pet_head: settings.pet_head,
+    asr_api_key: '',
+    asr_api_secret: '',
+    search_api_key: '',
+  };
   return { ...settings };
 }
 

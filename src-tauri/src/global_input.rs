@@ -269,6 +269,7 @@ pub fn start_listener(app: AppHandle) {
 fn consume_events(app: AppHandle, rx: Receiver<InputEvent>) {
     let keys = crate::voice_commands::start_key_worker(app.clone());
     let mut pressed: HashSet<u16> = HashSet::new();
+    let mut grabbed_pet = None;
     while let Ok(event) = rx.recv() {
         // vk == 0 是鼠标移动事件（见 send_mouse_move），只用于命中测试；
         // 按钮事件现在也带坐标，必须靠 vk 区分，否则会误吞按钮事件。
@@ -282,6 +283,15 @@ fn consume_events(app: AppHandle, rx: Receiver<InputEvent>) {
             pressed.insert(event.vk);
         } else {
             pressed.remove(&event.vk);
+        }
+
+        // 原生拖动开始后 WebView 收不到可靠的 pointerup，复用已有的左键事件配对。
+        if event.vk == 0x01 {
+            if event.down {
+                grabbed_pet = crate::pet_interaction::press(&app);
+            } else if let Some(before) = grabbed_pet.take() {
+                crate::pet_interaction::release(app.clone(), before);
+            }
         }
 
         // 鼠标穿透开启时，桌宠窗口收不到自身右键，需要全局右键弹原生菜单。

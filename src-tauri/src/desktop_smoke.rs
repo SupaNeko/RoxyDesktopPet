@@ -7,7 +7,9 @@ use std::{
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
-use tauri::{webview::PageLoadEvent, AppHandle, State, Webview, WebviewWindowBuilder};
+use tauri::{
+    webview::PageLoadEvent, AppHandle, Emitter, Manager, State, Webview, WebviewWindowBuilder,
+};
 
 struct Reports {
     action_dir: std::path::PathBuf,
@@ -48,6 +50,102 @@ fn smoke_saw_progress(reports: State<'_, Reports>) {
     std::fs::write(reports.action_dir.join("progress.flag"), "ok").unwrap();
 }
 
+// 只在隐藏的验收窗口模拟松手，不移动用户的鼠标，也不把测试入口编进发布版。
+#[tauri::command]
+fn smoke_pet_motion(
+    window: tauri::WebviewWindow,
+    at_taskbar: Option<bool>,
+    dragging: Option<bool>,
+    tapped: Option<bool>,
+    playing: Option<bool>,
+    points: Option<Vec<[f64; 2]>>,
+) -> Vec<bool> {
+    assert_eq!(window.label(), "pet");
+    if dragging == Some(true) {
+        window.emit_to("pet", "pet-dragged", ()).unwrap();
+    }
+    if tapped == Some(true) {
+        window.emit_to("pet", "pet-tapped", ()).unwrap();
+    }
+    if let Some(playing) = playing {
+        window
+            .emit_to(
+                "pet",
+                "pet-playback",
+                json!({"id": "smoke", "playing": playing}),
+            )
+            .unwrap();
+    }
+    if let Some(at_bar) = at_taskbar {
+        window
+            .emit_to("pet", "pet-dropped", json!({ "atTaskbar": at_bar }))
+            .unwrap();
+    }
+    crate::native_hit_test::smoke_hits(window.app_handle(), &points.unwrap_or_default())
+}
+
+// 在有底部任务栏的显示器中优先选择最上面的一块，只动隔离的隐藏窗口。
+#[tauri::command]
+async fn smoke_taskbar(
+    window: tauri::WebviewWindow,
+    align: bool,
+    restore: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    assert_eq!(window.label(), "pet");
+    assert!(!window.is_visible().map_err(|e| e.to_string())?);
+    let feet = crate::native_hit_test::pet_feet(window.app_handle(), false)
+        .ok_or("没有收到桌宠锚点")?
+        .round() as i32;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    let Some(monitor) = window
+        .available_monitors()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|m| {
+            let work = m.work_area();
+            let depth =
+                m.position().y + m.size().height as i32 - work.position.y - work.size.height as i32;
+            f64::from(depth) >= 16. * m.scale_factor()
+        })
+        .min_by_key(|m| m.position().y)
+    else {
+        return Ok(serde_json::Value::Null);
+    };
+    let work = monitor.work_area();
+    let edge = work.position.y + work.size.height as i32;
+    if restore == Some(true) {
+        let saved = crate::PetWindowPosition {
+            x: work.position.x + work.size.width as i32 / 2,
+            y: edge - 24,
+            anchored: true,
+        };
+        let origin = saved.anchored_origin(&window).ok_or("无法换算启动锚点")?;
+        let from = window.scale_factor().map_err(|e| e.to_string())?;
+        window.set_position(origin).map_err(|e| e.to_string())?;
+        eprintln!("隐藏桌宠启动定位，缩放 {from} → {}", monitor.scale_factor());
+        return Ok(json!({ "center": saved.x, "windowBottom": saved.y }));
+    }
+    if align {
+        window
+            .set_position(tauri::PhysicalPosition::new(
+                work.position.x + (work.size.width as i32 - size.width as i32) / 2,
+                edge - feet,
+            ))
+            .map_err(|e| e.to_string())?;
+    }
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let status = json!({
+        "edge": edge,
+        "anchor": pos.y + feet,
+        "screenBottom": monitor.position().y + monitor.size().height as i32,
+        "windowBottom": pos.y + size.height as i32,
+        "center": pos.x + size.width as i32 / 2,
+        "x": pos.x,
+    });
+    eprintln!("隐藏桌宠任务栏验收 {status}");
+    Ok(status)
+}
+
 // 只有测试进程可以同步各个隐藏窗口的步骤。用原生移动事件验收，不接管用户的真实光标。
 #[tauri::command]
 fn smoke_book_stage(reports: State<'_, Reports>, step: Option<u8>) -> u8 {
@@ -83,6 +181,8 @@ fn report_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         smoke_action_fixture,
         smoke_book_stage,
         smoke_book_position,
+        smoke_pet_motion,
+        smoke_taskbar,
         smoke_saw_progress
     ]
 }
@@ -175,6 +275,8 @@ if (-not [IO.File]::Exists('progress.flag')) { exit 7 }
                     | "smoke_action_fixture"
                     | "smoke_book_stage"
                     | "smoke_book_position"
+                    | "smoke_pet_motion"
+                    | "smoke_taskbar"
                     | "smoke_saw_progress"
             ) {
                 reporting(request)
@@ -215,7 +317,7 @@ if (-not [IO.File]::Exists('progress.flag')) { exit 7 }
     let handle = app.handle().clone();
     let (stop, wait) = mpsc::channel();
     let watchdog = std::thread::spawn(move || {
-        if wait.recv_timeout(Duration::from_secs(55)).is_err() {
+        if wait.recv_timeout(Duration::from_secs(125)).is_err() {
             handle.exit(1);
         }
     });

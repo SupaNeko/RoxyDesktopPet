@@ -72,7 +72,7 @@ use std::{
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    Emitter, Manager, WindowEvent,
 };
 use tokio::sync::Mutex;
 
@@ -110,6 +110,58 @@ struct PetWindowPosition {
     y: i32,
     #[serde(default)]
     anchored: bool,
+}
+
+impl PetWindowPosition {
+    fn origin_at_scale(
+        &self,
+        size: tauri::PhysicalSize<u32>,
+        current: f64,
+        target: f64,
+    ) -> tauri::PhysicalPosition<i32> {
+        // 跨屏时 Windows 会按目标屏幕的 DPI 调整无边框窗口的物理尺寸。
+        // 保存的是物理锚点，只缩放尺寸，再从底部中心反推左上角。
+        let projected = size.to_logical::<f64>(current).to_physical::<u32>(target);
+        tauri::PhysicalPosition::new(
+            self.x.saturating_sub((projected.width / 2) as i32),
+            self.y.saturating_sub(projected.height as i32),
+        )
+    }
+
+    fn anchored_origin(
+        &self,
+        window: &tauri::WebviewWindow,
+    ) -> Option<tauri::PhysicalPosition<i32>> {
+        let size = window.outer_size().ok()?;
+        let current = window.scale_factor().ok()?;
+        // 底边刚好贴着两屏分界时，取窗口内侧的像素，不能选到下一个屏幕。
+        let target = window
+            .monitor_from_point(f64::from(self.x), f64::from(self.y) - 1.0)
+            .ok()
+            .flatten()
+            .map(|monitor| monitor.scale_factor())
+            .unwrap_or(current);
+        Some(self.origin_at_scale(size, current, target))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pet_anchor_stays_fixed_across_monitor_scales() {
+    let saved = PetWindowPosition {
+        x: 960,
+        y: -32,
+        anchored: true,
+    };
+    for (size, from, to, expected) in [
+        ((400, 313), 1.25, 1.0, (800, -282)),
+        ((320, 250), 1.0, 1.25, (760, -345)),
+        ((320, 250), 1.0, 1.0, (800, -282)),
+        ((480, 375), 1.5, 1.0, (800, -282)),
+    ] {
+        let origin = saved.origin_at_scale(tauri::PhysicalSize::new(size.0, size.1), from, to);
+        assert_eq!((origin.x, origin.y), expected);
+    }
 }
 
 static PROGRAMMATIC_PET_POSITIONS: OnceLock<StdMutex<VecDeque<tauri::PhysicalPosition<i32>>>> =
@@ -152,11 +204,7 @@ fn load_pet_window_position(window: &tauri::WebviewWindow) -> Option<tauri::Phys
     let saved = std::fs::read_to_string(pet_window_position_path()).ok()?;
     let position: PetWindowPosition = serde_json::from_str(&saved).ok()?;
     if position.anchored {
-        let size = window.outer_size().ok()?;
-        return Some(tauri::PhysicalPosition::new(
-            position.x - size.width as i32 / 2,
-            position.y - size.height as i32,
-        ));
+        return position.anchored_origin(window);
     }
 
     // 兼容早期以左上角记录的位置。新版以底部中心为锚点，气泡高度变化时桌宠不会跳动。
@@ -206,6 +254,7 @@ fn reset_pet_window_position(app: &tauri::AppHandle) {
     expect_programmatic_pet_move(position);
     if window.set_position(position).is_ok() {
         save_pet_window_position(&window, position);
+        let _ = window.emit_to("pet", "pet-position-reset", ());
         let _ = window.show();
     }
 }
@@ -280,6 +329,7 @@ fn command_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send +
         study_commands::apply_study_change,
         study_commands::undo_study_change,
         settings::set_pet_outfit,
+        settings::set_pet_head,
         voice_commands::test_voice_output,
         commands::list_tool_hook_support,
         commands::write_tool_hook_config,
@@ -304,6 +354,7 @@ fn command_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send +
         study_commands::list_study_history,
         pet_interaction::set_mouse_passthrough,
         pet_interaction::get_mouse_passthrough,
+        pet_interaction::pet_at_taskbar,
         native_hit_test::update_pet_hit_test_layout
     ]
 }
@@ -401,6 +452,7 @@ pub fn run() {
                 pet_window.on_window_event(move |event| {
                     if let WindowEvent::Moved(position) = event {
                         if !consume_programmatic_pet_move(*position) {
+                            pet_interaction::moved(&position_window, *position);
                             save_pet_window_position(&position_window, *position);
                         }
                         action_book::follow_pet(position_window.app_handle());

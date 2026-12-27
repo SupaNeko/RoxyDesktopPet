@@ -11,7 +11,7 @@ import type { PetEmotion } from './types';
 
 // 先在两倍密度下做一次 2×2 面积平均。每半个像素都有对应的颜色，
 // 眼线、帽檐在两个整数像素之间移动时，也能保留和停住时相近的锐度。
-function sampleGrid(image: HTMLImageElement, width: number, height: number) {
+function sampleGrid(image: CanvasImageSource, width: number, height: number) {
   const grid = document.createElement('canvas');
   // 左侧发梢贴着原图边缘，左右各留一像素透明余量。
   grid.width = 2 * width + 4;
@@ -34,7 +34,12 @@ function sampleGrid(image: HTMLImageElement, width: number, height: number) {
 
 // 只在第一轮逐帧生成当前尺寸的动作，后续循环直接贴帧。按显示尺寸限制缓存，
 // 不保留八套全分辨率的副本，也不要求 WebView 支持 WebGL。
-export function petFrames(canvas: HTMLCanvasElement, image: HTMLImageElement, emotion: PetEmotion) {
+export function petFrames(
+  canvas: HTMLCanvasElement,
+  image: HTMLImageElement,
+  emotion: PetEmotion,
+  portrait: CanvasImageSource = image,
+) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw Error('当前窗口无法绘制待机动画');
   const height = Math.min(480, Math.round(image.clientHeight * Math.max(1.5, devicePixelRatio)));
@@ -44,7 +49,7 @@ export function petFrames(canvas: HTMLCanvasElement, image: HTMLImageElement, em
   canvas.width = width;
   canvas.height = height;
   ctx.imageSmoothingQuality = 'high';
-  const { pixels, stride } = sampleGrid(image, width, height);
+  const { pixels, stride } = sampleGrid(portrait, width, height);
   const frames = new Map<number, ImageData>();
   const weights = new Float32Array(width * height * 4);
   for (let y = 0; y < height; y++) {
@@ -104,12 +109,14 @@ export function petFrames(canvas: HTMLCanvasElement, image: HTMLImageElement, em
 
   // 在已缓存的呼吸帧上直接绘制眼睑，头部与眼睑共用位移，不重复采样眼周的原画。
   return (body: number, lid: LidFrame) => {
-    ctx.putImageData(bodyFrame(body), 0, 0);
-    if (!lid) return;
+    const pixels = bodyFrame(body);
+    ctx.putImageData(pixels, 0, 0);
+    if (!lid) return pixels;
     ctx.save();
     ctx.scale(scaleX, scale);
     ctx.translate(0, -breathPose(body).head * HEAD_LIFT);
     drawLids(ctx, emotion, lid);
     ctx.restore();
+    return pixels;
   };
 }

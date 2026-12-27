@@ -8,6 +8,7 @@
     getMood,
     getMousePassthrough,
     getSettings,
+    inTauri,
     openPetMenu,
     sendMessage,
     takeLocalActionNotices,
@@ -17,6 +18,8 @@
   import { errorText, formatDue, formatRepeat } from '../lib/format';
   import { observePetLayout, petImage } from '../lib/petLayout';
   import { playPetIdle } from '../lib/petIdle';
+  import { petStage } from '../lib/petClip';
+  import { spellStage } from '../lib/petSpell';
   import {
     present,
     advance,
@@ -28,9 +31,9 @@
   import type { Mood, Todo, VoiceStatus } from '../lib/types';
 
   let root: HTMLElement;
-  let pet: HTMLButtonElement;
   let image: HTMLImageElement;
   let idle: HTMLCanvasElement;
+  let motion: ReturnType<typeof playPetIdle>;
   let input = $state<HTMLInputElement>();
   let text = $state('');
   let sending = $state(false);
@@ -75,6 +78,18 @@
   // 进度只改文字，不能每秒重置气泡的关闭计时。终态切换类型后重新给足阅读时间。
   const activeId = $derived(active?.id);
   const activeKind = $derived(active?.trigger_type);
+  $effect(() => {
+    const interacting = Boolean(
+      active || thinking || composerVisible || todoNotice ||
+      voice.state === 'speaking' || voice.state === 'recognizing' || voice.state === 'thinking',
+    );
+    motion?.setInteracting(interacting);
+  });
+  $effect(() => {
+    // 麦克风的 speaking 代表用户在说话，不能当作桌宠的口型信号。
+    const reply = activeKind === 'error' || activeKind?.startsWith('local_action_') ? null : active;
+    motion?.speech.message(reply?.id ?? '', reply?.content.length ?? 0);
+  });
   const quizDeadline = $derived(active?.quiz ? active.created_at + quizSeconds * 1000 : null);
   $effect(() => {
     if (!activeId) return;
@@ -99,9 +114,14 @@
     bubbleSeconds = displaySetting('bubbleDisplaySeconds');
   }
   onMount(() => {
-    const disposeLayout = observePetLayout(root, pet, image);
-    const disposeIdle = playPetIdle(image, idle);
+    const layout = observePetLayout(root, image, idle);
+    motion = playPetIdle(image, idle, layout.publish);
     const events = subscriptionScope(fail);
+    events.on('pet-dragged', motion.drag);
+    events.on('pet-tapped', motion.tap);
+    events.on('pet-position-reset', motion.reset);
+    events.on('pet-dropped', motion.drop);
+    events.on('pet-playback', motion.speech.playback);
     const refreshMood = latestRead(
       getMood,
       (value) => (mood = value),
@@ -150,6 +170,11 @@
     });
     events.on('pet-hover-changed', (hover) => (petHovered = hover));
     events.on('pet-outfit-changed', (id) => (outfit = id));
+    let changedHead = false;
+    events.on('pet-head-changed', (head) => {
+      changedHead = true;
+      void motion.selectHead(head).catch(fail);
+    });
     events.on('study-enabled-changed', refreshMood);
     events.on('study-quiz-closed', (id) => {
       ({ active, queue, answer } = closeQuiz({ active, queue, answer }, id, quizSeconds));
@@ -157,7 +182,9 @@
     events.on('study-quiz-ttl-changed', (seconds) => (quizSeconds = seconds));
     void getSettings()
       .then((s) => {
+        if (disposed) return;
         outfit = s.pet_outfit;
+        if (!changedHead) void motion.selectHead(s.pet_head).catch(fail);
         quizSeconds = s.study_quiz_ttl_seconds;
       })
       .catch(fail);
@@ -168,8 +195,8 @@
     const timer = window.setInterval(refreshMood, 60000);
     return () => {
       disposed = true;
-      disposeIdle();
-      disposeLayout();
+      motion.dispose();
+      layout.dispose();
       events.close();
       clearInterval(timer);
     };
@@ -218,7 +245,12 @@
 </script>
 
 <svelte:window onstorage={loadDisplay} oncontextmenu={(e) => e.preventDefault()} />
-<main class="pet-window" bind:this={root} data-tauri-drag-region>
+<main
+  class="pet-window"
+  bind:this={root}
+  style:--peek-height={petStage.peekHeight * scale + 'px'}
+  data-tauri-drag-region
+>
   {#if todoNotice}
     <div class="todo-notice">
       <ListTodo size={13} /><span
@@ -264,14 +296,24 @@
   <button
     class="pet"
     class:hovered={petHovered}
-    bind:this={pet}
-    style:width={172 * scale + 'px'}
-    style:height={198 * scale + 'px'}
-    aria-label="洛琪希，双击输入消息"
+    style:--pet-width={petStage.width * scale + 'px'}
+    style:--pet-height={petStage.height * scale + 'px'}
+    style:--spell-width={spellStage.width * scale + 'px'}
+    style:--spell-height={spellStage.height * scale + 'px'}
+    style:--spell-inset={spellStage.inset * scale + 'px'}
+    style:--standing-height={petStage.standingHeight * scale + 'px'}
+    style:--peek-gap={(petStage.height - petStage.inset - petStage.peekHeight) * scale + 'px'}
+    style:--pet-inset={petStage.inset * scale + 'px'}
+    aria-label="洛琪希，趴着时单击探头，双击输入消息"
     title={mood?.label}
     ondblclick={openComposer}
+    onpointerdown={(event) => {
+      if (event.button === 0) motion?.twitch();
+    }}
     onclick={(event) => {
       if (event.detail === 0) void openComposer();
+      // Windows 拖动区可能吞掉 click，桌面版以原生松键后的判断为准。
+      else if (event.detail === 1 && !inTauri()) motion?.tap();
     }}
     oncontextmenu={showMenu}
     data-tauri-drag-region
@@ -327,30 +369,78 @@
   .pet {
     position: relative;
     padding: 0;
+    width: var(--pet-width);
+    height: var(--pet-height);
+    --foot-inset: var(--pet-inset);
+    /* 静态立绘的脚底始终在窗口底部上方 16px，给指尖的余量不改变吸附位置。 */
+    margin-bottom: calc(-1 * var(--foot-inset));
     border: 0;
     background: transparent;
     filter: drop-shadow(0 14px 10px rgba(50, 35, 24, 0.18));
-    transition: transform 0.18s ease-out;
+    transition: filter 0.18s ease-out;
   }
   .pet.hovered {
-    transform: translateY(-3px);
+    filter: drop-shadow(0 12px 9px rgba(50, 35, 24, 0.25)) brightness(1.035);
   }
   .pet:active {
-    transform: scale(0.98);
+    filter: drop-shadow(0 10px 7px rgba(50, 35, 24, 0.22)) brightness(0.97);
+  }
+  .pet:has(:global(canvas[data-pose='spell'])) {
+    width: var(--spell-width);
+    height: var(--spell-height);
+    --foot-inset: var(--spell-inset);
+  }
+  .pet-window:has(:global(canvas[data-pose='spell'])) {
+    /* 挥杖时让开右侧的杖尖。 */
+    --book-bottom: 16px;
+  }
+  .pet:has(
+    :global(
+      canvas:is(
+        [data-pose='sink'],
+        [data-pose='peek'],
+        [data-pose='peeking'],
+        [data-pose='watching'],
+        [data-pose='talking']
+      )
+    )
+  ) {
+    /* 落到栏后只剩预先裁好的像素，禁止阴影越过窗口和屏幕边界。 */
+    filter: none;
+    transition: none;
+    clip-path: inset(0);
+  }
+  .pet-window:has(
+    :global(canvas:is([data-pose='peek'], [data-pose='peeking'], [data-pose='watching'], [data-pose='talking']))
+  ) {
+    /* 书的点击框高 58px，书顶留在气泡下方 8px。输入框展开时再给气泡腾出一行。 */
+    --book-bottom: calc(var(--peek-height) + 30px - 58px);
+    --peek-input-bottom: calc(var(--peek-height) + 40px);
+  }
+  .pet-window:has(.pet-composer) {
+    --composer-clearance: 76px;
+  }
+  .pet:has(:global(canvas:is([data-pose='peek'], [data-pose='peeking'], [data-pose='watching'], [data-pose='talking']))) {
+    /* 让气泡贴近最高的帽尖，缩掉的透明区域也不能盖住输入、答题或关闭按钮。 */
+    margin-top: calc(20px + var(--composer-clearance, 0px) - var(--peek-gap));
+    clip-path: inset(calc(var(--peek-gap) - 1px) 0 0);
   }
   .pet img,
   .pet canvas {
+    position: absolute;
+    left: 0;
+    bottom: var(--foot-inset);
     width: 100%;
-    height: 100%;
+    height: var(--standing-height);
     object-fit: contain;
     pointer-events: none;
   }
   .pet img {
     display: block;
   }
-  .pet canvas {
-    position: absolute;
-    inset: 0;
+  .pet :global(canvas[data-pose]) {
+    bottom: 0;
+    height: 100%;
   }
   .pet canvas:not([hidden]) + img {
     opacity: 0;
@@ -420,15 +510,13 @@
     pointer-events: none;
   }
   .pet {
-    width: 172px;
-    height: 198px;
     flex-shrink: 0;
     pointer-events: auto;
   }
   .todo-notice {
     position: relative;
     flex-shrink: 0;
-    width: calc(100% - 28px);
+    width: min(264px, 100% - 28px);
     margin: 0 14px 4px;
     padding: 8px 12px;
     display: flex;
@@ -449,7 +537,7 @@
   .speech-bubble {
     position: relative;
     flex-shrink: 0;
-    width: calc(100% - 28px);
+    width: min(264px, 100% - 28px);
     margin: 0 14px 2px;
     padding: 13px 16px;
     border: 1px solid rgba(190, 177, 163, 0.85);
@@ -484,9 +572,9 @@
   .pet-composer {
     position: absolute;
     z-index: 12;
-    left: 22px;
-    right: 22px;
-    bottom: 76px;
+    left: max(22px, 50% - 138px);
+    right: max(22px, 50% - 138px);
+    bottom: var(--peek-input-bottom, 76px);
     display: grid;
     grid-template-columns: minmax(0, 1fr) 34px 34px;
     gap: 6px;

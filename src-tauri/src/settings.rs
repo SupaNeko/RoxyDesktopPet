@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+/// 头型是独立于服装、心情和动作的本地外观选项。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PetHead {
+    #[default]
+    Hat,
+    Bare,
+    Cat,
+}
+
 /// 编程联动中单个工具的文本配置（固定提示文本 + 语音文本）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolHookToolText {
@@ -71,6 +81,8 @@ pub struct AppSettings {
     pub pet_show_on_fullscreen: bool,
     /// 桌宠当前服装 id（"default" 为默认服装，无表情差分的服装由前端回退到平静表情图）
     pub pet_outfit: String,
+    #[serde(default)]
+    pub pet_head: PetHead,
     /// 联网搜索服务商："" 关闭 | "bocha" | "tavily"
     pub search_provider: String,
     #[serde(serialize_with = "hide_secret")]
@@ -142,6 +154,7 @@ impl Default for AppSettings {
             push_to_talk_shortcut: String::new(),
             pet_show_on_fullscreen: true,
             pet_outfit: "default".into(),
+            pet_head: PetHead::Hat,
             search_provider: String::new(),
             search_api_key: String::new(),
             search_base_url: String::new(),
@@ -329,6 +342,8 @@ fn normalized(
         } else {
             request.pet_outfit.trim().into()
         },
+        // 两个入口都用专用命令即时保存，过期的设置表单不能撤销刚刚在菜单中的选择。
+        pet_head: existing.pet_head,
         search_provider: search_provider.into(),
         search_api_key,
         search_base_url: search_base_url.into(),
@@ -496,9 +511,48 @@ pub async fn set_pet_outfit(
     Ok(outfit)
 }
 
+#[tauri::command]
+pub async fn set_pet_head(
+    app: AppHandle,
+    db_state: State<'_, DbState>,
+    head: PetHead,
+) -> Result<PetHead, String> {
+    let conn = db_state.0.lock().await;
+    crate::settings_store::set_pet_head(&conn, head).map_err(|e| e.to_string())?;
+    let _ = app.emit("pet-head-changed", head);
+    Ok(head)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_selection_survives_upgrade_and_an_outdated_settings_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.db");
+        let mut conn = db::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE app_settings DROP COLUMN pet_head;")
+            .unwrap();
+        drop(conn);
+        conn = db::open(&path).unwrap();
+        let form = db::get_settings(&conn).unwrap();
+        assert_eq!(form.pet_head, PetHead::Hat);
+        for head in [PetHead::Bare, PetHead::Cat, PetHead::Hat, PetHead::Cat] {
+            crate::settings_store::set_pet_head(&conn, head).unwrap();
+            let saved = persist(&mut conn, form.clone(), &model(), |_| Ok(())).unwrap();
+            assert_eq!(saved.pet_head, head);
+            assert_eq!(saved.pet_outfit, form.pet_outfit);
+        }
+        assert!(serde_json::from_str::<PetHead>(r#""bird""#).is_err());
+        assert!(conn
+            .execute("UPDATE app_settings SET pet_head='bird'", [])
+            .is_err());
+        drop(conn);
+        let loaded = db::get_settings(&db::open(&path).unwrap()).unwrap();
+        assert_eq!(loaded.pet_head, PetHead::Cat);
+        assert_eq!(serde_json::to_value(loaded).unwrap()["pet_head"], "cat");
+    }
 
     fn model() -> ModelConfig {
         ModelConfig {

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>透明帧动画预览</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5fa;color:#202c47;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:860px;margin:auto;padding:clamp(12px,3vw,32px)}
+header,footer,nav,.buttons{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,footer,nav{justify-content:space-between}
+header{margin-bottom:14px}h1{font-size:23px;letter-spacing:.04em;line-height:1.3;margin:0}
+small,footer{color:#596784;font-size:13px}footer{padding:10px 0}
+article{background:white;border:1px solid #dce1ef;border-radius:18px;overflow:hidden;box-shadow:0 10px 40px #172f570c}
+#stage{position:relative;display:grid;place-items:center;background:#e7ebf3}
+#stage[data-bg="grid"]{background:repeating-conic-gradient(#dbe1ed 0 25%,#e9edf6 0 50%) 0 0 / 28px 28px}
+#stage[data-bg="dark"]{background:#20283b}#stage[data-bg="light"]{background:#fffcf5}
+canvas{display:block;max-width:100%;max-height:64vh;object-fit:contain;cursor:pointer}
+#stage[data-size="small"] canvas{max-height:230px;max-width:min(100%,230px)}
+#stage[data-size="small"]{min-height:min(440px,58vh)}
+section{padding:14px 20px 20px;border-top:1px solid #dce1ef}
+output{font-size:14px;font-variant-numeric:tabular-nums}#time{color:#536382}
+input{accent-color:#2b55ad}#bar{display:block;width:100%;margin:9px 0 16px;cursor:pointer}
+button,select{font:inherit;font-size:14px;color:inherit;padding:7px 13px;border:1px solid #d9dfeb;border-radius:9px;background:white;cursor:pointer}
+button:hover{border-color:#7691c4}button[aria-pressed=true]{background:#edf2ff;border-color:#91a8da;color:#234c97}
+#play{background:#274e9e;color:white;border-color:#274e9e;min-width:88px}
+label{cursor:pointer;font-size:14px}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #6b90df;outline-offset:2px}
+a{color:#2b55ad;text-decoration:none}a:hover{text-decoration:underline}
+@media(max-width:550px){button,select{padding:6px 10px}section{padding:12px}.buttons{gap:6px}header{gap:8px}}
+</style>
+<main>
+<header><div><h1>透明帧动画</h1><small id="meta"></small></div>
+<div class="buttons"><button data-bg="grid" aria-pressed="true">透明格</button><button data-bg="dark" aria-pressed="false">深色</button><button data-bg="light" aria-pressed="false">浅色</button><button id="size" aria-pressed="false">小尺寸</button></div>
+</header>
+<article>
+<div id="stage" data-bg="grid"><canvas id="view" aria-label="透明帧动画，点击播放或暂停"></canvas></div>
+<section>
+<nav><output id="frame">正在解码图集…</output><output id="time"></output></nav>
+<input id="bar" type="range" min="0" step="1" value="0" aria-label="动画时间">
+<nav>
+<div class="buttons"><button id="play">播放</button><button id="prev" title="上一个姿势">← 前一帧</button><button id="next" title="下一个姿势">后一帧 →</button><button id="reverse">倒放</button></div>
+<div class="buttons"><label><input id="loop" type="checkbox"> 循环</label><select id="speed" aria-label="播放速度"><option value=".25">¼ 倍速</option><option value=".5">½ 倍速</option><option value="1" selected>正常速度</option><option value="1.5">1.5 倍速</option></select></div>
+</nav></section>
+</article>
+<footer><span>空格播放或暂停　← → 逐帧查看</span><a href="animation.png" download>保存透明 APNG ↓</a></footer>
+</main>
+<script>
+const data=/*ANIMATION*/null
+const $=id=>document.getElementById(id)
+const {frames,pages,rect,width,height,durationUs}=data
+const canvas=$('view'),ctx=canvas.getContext('2d')
+canvas.width=width;canvas.height=height
+const seconds=t=>(t/1e6).toFixed(2)
+$('bar').max=durationUs
+$('loop').checked=data.loop
+$('meta').textContent=width+' × '+height+'　·　'+frames.length+' 个姿势　·　'+seconds(durationUs)+' 秒'
+let t=0,index=-1,dir=1,last=0,raf=0,ready=false
+const images=pages.map(page=>{const img=new Image();img.src=page.file;return img})
+function draw(){
+ if(!ready)return
+ let lo=0,hi=frames.length
+ while(hi-lo>1){const mid=(lo+hi)>>1;if(frames[mid].startUs<=t)lo=mid;else hi=mid}
+ if(lo!==index){
+  index=lo
+  const f=frames[index],s=f.sprite
+  ctx.clearRect(0,0,width,height)
+  ctx.drawImage(images[s.page],s.x,s.y,rect.width,rect.height,rect.x,rect.y,rect.width,rect.height)
+  $('frame').value='第 '+(index+1)+' / '+frames.length+' 帧　·　原片第 '+(f.sourceFrame+1)+' 帧'
+ }
+ $('bar').value=t;$('time').value=seconds(t)+' / '+seconds(durationUs)+' s'
+}
+function pause(){cancelAnimationFrame(raf);raf=0;$('play').textContent=t>=durationUs?'重播':'播放'}
+function tick(now){
+ t+=Math.max(0,now-last)*1000*dir*Number($('speed').value);last=now
+ if(t>=durationUs||t<0){
+  if($('loop').checked)t=(t%durationUs+durationUs)%durationUs
+  else {t=Math.max(0,Math.min(durationUs,t));draw();pause();return}
+ }
+ draw();raf=requestAnimationFrame(tick)
+}
+function play(d){
+ if(!ready)return
+ pause();dir=d
+ if(t>=durationUs&&d>0)t=0
+ if(t<=0&&d<0)t=durationUs
+ last=performance.now();draw();$('play').textContent='暂停';raf=requestAnimationFrame(tick)
+}
+function step(d){pause();t=frames[Math.max(0,Math.min(index+d,frames.length-1))].startUs;draw()}
+$('bar').oninput=()=>{pause();t=Number($('bar').value);draw()}
+$('play').onclick=canvas.onclick=()=>raf?pause():play(1)
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);$('reverse').onclick=()=>play(-1)
+const colors=document.querySelectorAll('button[data-bg]')
+for(const b of colors)b.onclick=()=>{for(const a of colors)a.setAttribute('aria-pressed',String(a===b));$('stage').dataset.bg=b.dataset.bg}
+$('size').onclick=()=>{const small=$('stage').dataset.size!=='small';$('stage').dataset.size=small?'small':'full';$('size').setAttribute('aria-pressed',String(small))}
+document.onkeydown=e=>{
+ if(['INPUT','SELECT'].includes(e.target.tagName)&&e.target.id!=='bar')return
+ if(e.code==='Space'){e.preventDefault();if(!e.repeat)$('play').click()}
+ if(['ArrowLeft','ArrowRight'].includes(e.code)){e.preventDefault();step(e.code==='ArrowRight'?1:-1)}
+}
+Promise.all(images.map(img=>img.decode())).then(()=>{ready=true;draw();play(1)}).catch(()=>{$('frame').value='图集未加载。请完整解压后再打开本页。'})
+</script>
+</html>

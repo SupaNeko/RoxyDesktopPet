@@ -13,12 +13,33 @@ const blink = [
   [210, 0],
 ] as const;
 
-export function idleTimeline(random = Math.random) {
-  let start = 0;
-  let period = 4200;
+// 坐姿只在眼睑变化时重绘，不需要为静止的身体启动呼吸计时器。
+export function blinkTimeline(random = Math.random) {
   let nextBlink = 1400 + random() * 1600;
   let second = false;
 
+  return (ms: number) => {
+    let due = Infinity;
+    let lid: LidFrame = 0;
+    if (ms >= nextBlink + blink[blink.length - 1][0]) {
+      second = !second && random() < 0.12;
+      nextBlink = ms + (second ? 145 + random() * 90 : 2650 + random() * 3550);
+    }
+    for (const [offset, pose] of blink) {
+      if (ms < nextBlink + offset) {
+        due = nextBlink + offset;
+        break;
+      }
+      lid = pose;
+    }
+    return { lid, due };
+  };
+}
+
+export function idleTimeline(random = Math.random) {
+  const eyes = blinkTimeline(random);
+  let start = 0;
+  let period = 4200;
   return (ms: number) => {
     if (ms >= start + period) {
       start += period;
@@ -27,20 +48,8 @@ export function idleTimeline(random = Math.random) {
     }
     const frameMs = period / BREATH_FRAMES;
     const body = Math.floor((ms - start) / frameMs);
-    let due = start + (body + 1) * frameMs;
-    let lid: LidFrame = 0;
-    if (ms >= nextBlink + blink[blink.length - 1][0]) {
-      second = !second && random() < 0.12;
-      nextBlink = ms + (second ? 145 + random() * 90 : 2650 + random() * 3550);
-    }
-    for (const [offset, pose] of blink) {
-      if (ms < nextBlink + offset) {
-        due = Math.min(due, nextBlink + offset);
-        break;
-      }
-      lid = pose;
-    }
-    return { body, lid, due };
+    const { lid, due } = eyes(ms);
+    return { body, lid, due: Math.min(due, start + (body + 1) * frameMs) };
   };
 }
 
