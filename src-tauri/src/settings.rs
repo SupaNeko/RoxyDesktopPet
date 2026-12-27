@@ -36,6 +36,9 @@ pub struct AppSettings {
     #[serde(skip_deserializing)]
     pub voice_output_enabled: bool,
     pub voice_output_mode: String,
+    pub voice_vram_guard: bool,
+    pub voice_pause_fullscreen: bool,
+    pub voice_idle_minutes: u32,
     pub microphone_device_name: Option<String>,
     pub asr_app_id: String,
     #[serde(serialize_with = "hide_secret")]
@@ -109,6 +112,9 @@ impl Default for AppSettings {
             api_key_configured: false,
             voice_output_enabled: false,
             voice_output_mode: "disabled".into(),
+            voice_vram_guard: true,
+            voice_pause_fullscreen: false,
+            voice_idle_minutes: 0,
             microphone_device_name: None,
             asr_app_id: String::new(),
             asr_api_key: String::new(),
@@ -280,6 +286,9 @@ fn normalized(
             "gpt_sovits" => request.voice_output_mode,
             _ => "disabled".into(),
         },
+        voice_vram_guard: request.voice_vram_guard,
+        voice_pause_fullscreen: request.voice_pause_fullscreen,
+        voice_idle_minutes: request.voice_idle_minutes.min(1440),
         microphone_device_name: request
             .microphone_device_name
             .filter(|name| !name.trim().is_empty()),
@@ -417,6 +426,7 @@ pub async fn save_settings(
         }
         (old, saved)
     };
+    crate::voice_manager::configure(&app, (&settings).into());
     if crate::voice_commands::input_changed(&previous, &settings) {
         if let Err(error) = crate::voice_commands::apply(&app, &settings).await {
             crate::audio::emit(
@@ -429,13 +439,6 @@ pub async fn save_settings(
     }
     let _ = app.emit("voice-input-mode-changed", &settings.voice_input_mode);
     drop(guard);
-    if previous.voice_output_mode != settings.voice_output_mode {
-        if settings.voice_output_mode == "gpt_sovits" {
-            crate::voice_commands::start_gpt_sovits(app.clone());
-        } else {
-            app.state::<crate::voice_output::VoiceOutputState>().stop();
-        }
-    }
     let _ = app.emit("proactive-enabled-changed", settings.proactive_enabled);
     let _ = app.emit("study-enabled-changed", settings.study_enabled);
     let _ = app.emit("study-quiz-ttl-changed", settings.study_quiz_ttl_seconds);
@@ -632,9 +635,28 @@ mod tests {
     }
 
     #[test]
+    fn saves_voice_resource_preferences_without_enabling_voice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = db::open(&dir.path().join("voice.db")).unwrap();
+        let request = AppSettings {
+            voice_vram_guard: false,
+            voice_pause_fullscreen: true,
+            voice_idle_minutes: 15,
+            ..Default::default()
+        };
+        persist(&mut conn, request, &model(), |_| Ok(())).unwrap();
+        let saved = db::get_settings(&conn).unwrap();
+        assert!(!saved.voice_output_enabled);
+        assert!(!saved.voice_vram_guard);
+        assert!(saved.voice_pause_fullscreen);
+        assert_eq!(saved.voice_idle_minutes, 15);
+    }
+
+    #[test]
     fn invalid_mode_and_bounds_are_normalized_before_persistence() {
         let input = AppSettings {
             voice_output_mode: "无效".into(),
+            voice_idle_minutes: 2000,
             voice_input_mode: "无效".into(),
             study_review_min_minutes: 80,
             study_review_max_minutes: 1,
@@ -646,6 +668,7 @@ mod tests {
         let mut saved = normalized(input, &AppSettings::default(), &model()).unwrap();
         assert_eq!(saved.voice_output_mode, "disabled");
         assert!(!saved.voice_output_enabled);
+        assert_eq!(saved.voice_idle_minutes, 1440);
         assert_eq!(saved.voice_input_mode, "disabled");
         assert_eq!(saved.study_review_max_minutes, 80);
         assert_eq!(saved.study_quiz_ttl_seconds, 5);

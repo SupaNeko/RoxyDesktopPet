@@ -60,6 +60,13 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 语音暂停独立于显示偏好，只复用与桌宠所在屏幕相关的判定。
+pub fn fullscreen_on_pet_monitor(app: &AppHandle) -> bool {
+    app.get_webview_window("pet")
+        .and_then(|pet| pet.hwnd().ok())
+        .is_some_and(|hwnd| foreground_fullscreen_on_monitor(hwnd.0))
+}
+
 /// 前台窗口是否是与 `reference_hwnd` 同一块显示器上的全屏窗口。
 #[cfg(windows)]
 fn foreground_fullscreen_on_monitor(reference_hwnd: windows_sys::Win32::Foundation::HWND) -> bool {

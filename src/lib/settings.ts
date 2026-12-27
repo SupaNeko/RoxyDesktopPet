@@ -11,6 +11,9 @@ export function createSettings(): AppSettings {
     api_key_configured: false,
     voice_output_enabled: false,
     voice_output_mode: 'disabled',
+    voice_vram_guard: true,
+    voice_pause_fullscreen: false,
+    voice_idle_minutes: 0,
     microphone_device_name: null,
     asr_app_id: '',
     asr_api_key: '',
@@ -101,6 +104,8 @@ export function validateSettings(settings: AppSettings, bubbleSeconds: number) {
   }
   if (!Number.isInteger(bubbleSeconds) || bubbleSeconds < 1 || bubbleSeconds > 600)
     throw Error('气泡显示时间应为 1 到 600 秒');
+  if (settings.voice_idle_minutes < 0 || settings.voice_idle_minutes > 1440)
+    throw Error('语音空闲时间应为 0 到 1440 分钟，填 0 表示保持加载');
   if (settings.proactive_min_minutes > settings.proactive_max_minutes)
     throw Error('主动消息的最短间隔不能大于最长间隔');
   if (settings.study_review_min_minutes > settings.study_review_max_minutes)

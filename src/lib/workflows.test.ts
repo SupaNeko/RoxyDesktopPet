@@ -128,6 +128,17 @@ describe('桌宠显示和设置', () => {
     expect(() => validateSettings({ ...a, study_review_daily_limit: NaN }, 30)).toThrow();
     expect(() => validateSettings({ ...a, proactive_min_minutes: 900 }, 30)).toThrow();
   });
+  it('显存管理默认保护已启用的语音，空闲时间支持关闭和整分钟', () => {
+    const a = createSettings();
+    expect(a.voice_output_mode).toBe('disabled');
+    expect(a.voice_vram_guard).toBe(true);
+    expect(a.voice_pause_fullscreen).toBe(false);
+    expect(a.voice_idle_minutes).toBe(0);
+    for (const minutes of [0, 30, 1440])
+      expect(() => validateSettings({ ...a, voice_idle_minutes: minutes }, 30)).not.toThrow();
+    for (const minutes of [1.5, -1, 1441, NaN])
+      expect(() => validateSettings({ ...a, voice_idle_minutes: minutes }, 30)).toThrow();
+  });
 });
 
 describe('历史记录和统计', () => {

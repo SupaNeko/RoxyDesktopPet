@@ -6,7 +6,10 @@ CREATE TABLE IF NOT EXISTS app_settings (
     user_name TEXT NOT NULL,
     api_base_url TEXT NOT NULL,
     api_model TEXT NOT NULL,
-    voice_output_enabled INTEGER NOT NULL DEFAULT 0
+    voice_output_enabled INTEGER NOT NULL DEFAULT 0,
+    voice_vram_guard INTEGER NOT NULL DEFAULT 1,
+    voice_pause_fullscreen INTEGER NOT NULL DEFAULT 0,
+    voice_idle_minutes INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (

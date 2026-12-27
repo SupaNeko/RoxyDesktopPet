@@ -436,7 +436,7 @@ async fn execute(
     if tools.is_empty() {
         return Err("没有已启用的可用工具".into());
     }
-    let voice = settings.voice_output_mode == "gpt_sovits";
+    let voice = crate::voice_manager::wants_speech(app, &settings);
     let reply_tool = reply::reply_tool(voice, false, false);
     tools.push(reply_tool.clone());
     let mut messages = vec![

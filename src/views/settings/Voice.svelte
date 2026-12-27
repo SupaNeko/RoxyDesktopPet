@@ -51,11 +51,22 @@
   const outputLabels: Record<NonNullable<VoiceRuntime['output']>['status'], string> = {
     not_configured: '未安装扩展',
     not_started: '未启动',
+    checking: '检查显存',
     available: '已就绪',
     starting: '启动中',
+    paused_vram: '显存保护',
+    paused_fullscreen: '全屏暂停',
+    idle: '已休眠',
     unsupported_gpu: '不支持',
     error: '启动失败',
   };
+  const output = $derived(runtime?.output);
+  const memory = $derived(output?.memory);
+  const paused = $derived(
+    (output?.status === 'paused_vram' && settings.voice_vram_guard) ||
+      (output?.status === 'paused_fullscreen' && settings.voice_pause_fullscreen),
+  );
+  const gib = (mib: number) => Number((mib / 1024).toFixed(2));
   const refresh = latestRead(
     () => getVoiceRuntime(settings.voice_output_mode === 'gpt_sovits'),
     (value) => {
@@ -146,11 +157,11 @@
 <section>
   <h2>语音与麦克风</h2>
   <div class="voice-settings">
-    <div class="model-summary">
-      <strong>语音输出</strong><small>洛琪希专用 GPT-SoVITS</small><span
-        class:ready={settings.voice_output_mode === 'gpt_sovits'}
-        >{settings.voice_output_mode === 'gpt_sovits' ? 'GPT-SoVITS' : '关闭'}</span
-      >
+    <div class="model-summary engine">
+      <strong>语音输出</strong><small>洛琪希 · 日语朗读</small>
+      <span role="status" class:ready={output?.status === 'available'} class:paused>
+        {settings.voice_output_mode !== 'gpt_sovits' ? '关闭' : output ? outputLabels[output.status] : '检测中'}
+      </span>
     </div>
     <div class="voice-modes">
       <label
@@ -169,15 +180,13 @@
       >
     </div>
     {#if settings.voice_output_mode === 'gpt_sovits'}
-      <div class="model-summary">
-        <strong>GPT-SoVITS v2ProPlus</strong><small
-          >{runtime?.output?.gpu ?? '仅支持 NVIDIA GPU'}</small
-        >
-        <span class:ready={runtime?.output?.status === 'available'}>
-          {runtime?.output ? outputLabels[runtime.output.status] : '检测中'}
-        </span>
-      </div>
-      <p class="note">{runtime?.output?.detail ?? '正在检测显卡与语音扩展…'}</p>
+      <p class="note">v2ProPlus · {output?.gpu ?? '仅支持 NVIDIA GPU'}</p>
+      {#if output?.status !== 'available'}
+        <p class="note">{output?.detail ?? '正在检测显卡与语音扩展…'}</p>
+      {/if}
+      {#if output?.external}
+        <p class="note">正在使用外部语音服务。暂停时只停止朗读，外部进程仍会占用显存。</p>
+      {/if}
       <div class="voice-preview">
         <label for="voice-emotion">试听语气</label>
         <select id="voice-emotion" bind:value={testEmotion} disabled={testingVoice}>
@@ -185,11 +194,51 @@
             <option value={key}>{label}</option>
           {/each}
         </select>
-        <button type="button" class="test-button" onclick={testVoice} disabled={testingVoice}>
-          {testingVoice ? '正在试听…' : '保存并试听'}
+        <button type="button" class="test-button" onclick={testVoice} disabled={testingVoice || paused}>
+          {paused ? '已暂停' : testingVoice ? '正在试听…' : '保存并试听'}
         </button>
       </div>
       <p class="note">用同一句日语试听。聊天时会根据回复自动切换语气。</p>
+      <div class="resource-options">
+        <strong>语音资源管理</strong>
+        <label class="choice">
+          <input type="checkbox" bind:checked={settings.voice_vram_guard} />
+          显存紧张时自动释放语音模型
+        </label>
+        {#if settings.voice_vram_guard}
+          {#if memory}
+            <div class="memory" class:low={memory.free_mib <= memory.pause_mib}>
+              <div class="memory-row">
+                <span>可用显存</span>
+                <strong>{gib(memory.free_mib)} / {gib(memory.total_mib)} GiB</strong>
+              </div>
+              <div class="track" aria-hidden="true">
+                <div style:width={100 * memory.free_mib / memory.total_mib + '%'}></div>
+                <i style:left={100 * memory.pause_mib / memory.total_mib + '%'}></i>
+                <i style:left={100 * memory.resume_mib / memory.total_mib + '%'}></i>
+              </div>
+              <p class="note">低至 {gib(memory.pause_mib)} GiB 时暂停，回升至
+                {gib(memory.resume_mib)} GiB 并稳定 20 秒后重新加载。</p>
+            </div>
+          {:else if output?.status === 'idle'}
+            <p class="note">休眠期间不监测显存，唤醒时重新检查。</p>
+          {:else if output?.monitor_unavailable}
+            <p class="note">暂时读不到显存，正在自动重试。显存保护期间会等到读数恢复。</p>
+          {:else}
+            <p class="note">只读取显卡容量和余量。显存恢复后自动加载，期间仍可文字聊天。</p>
+          {/if}
+        {/if}
+        <label class="choice">
+          <input type="checkbox" bind:checked={settings.voice_pause_fullscreen} />
+          桌宠所在屏幕有全屏应用时也暂停
+        </label>
+        <label class="idle-time">
+          空闲后卸载模型
+          <input type="number" min="0" max="1440" step="1" bind:value={settings.voice_idle_minutes} />
+          分钟
+        </label>
+        <p class="note">填 0 关闭空闲卸载。休眠后首次朗读需等待模型加载，可能要几十秒。</p>
+      </div>
     {/if}
   </div>
   <div class="asr-settings">
@@ -294,14 +343,68 @@
 </section>
 
 <style>
+  .engine {
+    margin-bottom: 0;
+  }
+  .engine .paused {
+    color: #924520;
+  }
+  .resource-options {
+    display: grid;
+    gap: 8px;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+  .resource-options label,
+  .memory-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .choice {
+    cursor: pointer;
+  }
+  .idle-time input {
+    width: 78px;
+    margin-left: auto;
+  }
+  .memory {
+    padding-left: 24px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .memory-row {
+    justify-content: space-between;
+  }
+  .track {
+    position: relative;
+    background: #e6dbce;
+    height: 6px;
+    border-radius: 3px;
+    margin: 8px 0;
+    overflow: hidden;
+  }
+  .track div {
+    height: 100%;
+    background: #568069;
+  }
+  .low .track div {
+    background: #ad5530;
+  }
+  .track i {
+    position: absolute;
+    inset-block: 0;
+    width: 2px;
+    background: var(--field);
+  }
+  .voice-settings .note {
+    margin: 0;
+  }
   .voice-preview {
     display: grid;
     grid-template-columns: auto minmax(72px, 1fr) auto;
     align-items: center;
     gap: 9px;
-  }
-  .voice-preview + .note {
-    margin-top: 0;
   }
   .device-row {
     display: grid;
@@ -364,5 +467,9 @@
     padding: 8px 13px;
     color: white;
     background: #8d563f;
+  }
+  .test-button:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 </style>

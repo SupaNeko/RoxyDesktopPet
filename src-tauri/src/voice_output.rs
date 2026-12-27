@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 #[derive(Default)]
 pub struct VoiceOutputState {
-    current: Mutex<Option<Arc<Playback>>>,
+    current: Mutex<Weak<Playback>>,
 }
 
 struct Playback {
@@ -24,23 +24,28 @@ impl VoiceOutputState {
             stopped: watch::channel(false).0,
             sink: Mutex::default(),
         });
-        let old = self
-            .current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(playback.clone());
+        let old = std::mem::replace(
+            &mut *self.current.lock().unwrap_or_else(|e| e.into_inner()),
+            Arc::downgrade(&playback),
+        )
+        .upgrade();
         if let Some(old) = old {
             old.stop();
         }
         playback
     }
 
-    pub fn stop(&self) {
-        let old = self
-            .current
+    pub fn busy(&self) -> bool {
+        self.current
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .upgrade()
+            .is_some_and(|playback| !playback.stale())
+    }
+
+    pub fn stop(&self) {
+        let old =
+            std::mem::take(&mut *self.current.lock().unwrap_or_else(|e| e.into_inner())).upgrade();
         if let Some(old) = old {
             old.stop();
         }
@@ -91,13 +96,25 @@ pub fn schedule(app: AppHandle, message: Message) {
     {
         return;
     }
+    if !app
+        .state::<crate::gpt_sovits::GptSoVitsState>()
+        .manager
+        .request()
+    {
+        return;
+    }
     let playback = app.state::<VoiceOutputState>().begin();
     tauri::async_runtime::spawn(async move {
         if let Err(error) = playback
             .run(generate_and_play(&app, &message, &playback))
             .await
         {
-            if !playback.stale() {
+            if !playback.stale()
+                && app
+                    .state::<crate::gpt_sovits::GptSoVitsState>()
+                    .manager
+                    .allowed()
+            {
                 playback.stop();
                 log_warn!("语音输出失败（{}）：{error}", message.trigger_type);
                 let _ = app.emit("voice-output-error", error);
@@ -107,6 +124,14 @@ pub fn schedule(app: AppHandle, message: Message) {
 }
 
 pub async fn test(app: &AppHandle, emotion: &str) -> Result<(), String> {
+    if !app
+        .state::<crate::gpt_sovits::GptSoVitsState>()
+        .manager
+        .request()
+    {
+        crate::gpt_sovits::check_bundle()?;
+        return Err("当前已关闭或暂停语音输出，请在恢复后试听".into());
+    }
     let message = Message {
         id: uuid::Uuid::new_v4().to_string(),
         role: "assistant".into(),
@@ -146,6 +171,32 @@ async fn generate_and_play(
     gpt_sovits_tts(app, message, &output, playback).await
 }
 
+/// 请求本地语音流，允许离线验收直接检查响应而不打开扬声器。
+pub(crate) async fn request_stream(
+    runtime: &crate::gpt_sovits::GptSoVitsState,
+    text: &str,
+    emotion: &str,
+) -> Result<reqwest::Response, String> {
+    let references = crate::gpt_sovits::ensure(runtime).await?;
+    log_info!("语音服务已就绪，合成 {} 字", text.chars().count());
+    let reference = crate::voice_reference::select(&references, emotion)?;
+    let response = crate::gpt_sovits::local_client()?
+        .post(runtime.tts_url())
+        .json(&serde_json::json!({
+            "text": text, "text_lang": "ja", "ref_audio_path": reference.path,
+            "prompt_text": reference.prompt_text, "prompt_lang": "ja",
+            "text_split_method": "cut5", "batch_size": 1, "media_type": "wav",
+            "streaming_mode": 2, "top_k": 15, "top_p": 1.0, "temperature": 1.0, "speed_factor": 1.0
+        }))
+        .send()
+        .await
+        .map_err(|_| "GPT-SoVITS 请求失败，请检查本地语音服务")?;
+    if !response.status().is_success() {
+        return Err(format!("GPT-SoVITS 请求失败（{}）", response.status()));
+    }
+    Ok(response)
+}
+
 /// GPT-SoVITS 流式合成：边合成边播放，结束后落盘缓存。
 /// api_v2.py 在 streaming_mode 2/3 + media_type "wav" 下，先返回一个占位长度的
 /// WAV 头，随后按合成进度返回裸 int16 PCM chunk；合成结束后用
@@ -162,19 +213,8 @@ async fn gpt_sovits_tts(
         .filter(|v| !v.trim().is_empty())
         .ok_or("GPT-SoVITS 消息缺少日文文本")?;
     let runtime = app.state::<crate::gpt_sovits::GptSoVitsState>();
-    let references = crate::gpt_sovits::ensure(runtime.inner()).await?;
-    log_info!("语音服务已就绪，合成 {} 字", text.chars().count());
-    let reference =
-        crate::voice_reference::select(&references, message.emotion.as_deref().unwrap_or("calm"))?;
-    let client = crate::gpt_sovits::local_client()?;
-    let response = client.post("http://127.0.0.1:9880/tts").json(&serde_json::json!({
-        "text":text,"text_lang":"ja","ref_audio_path":reference.path,"prompt_text":reference.prompt_text,"prompt_lang":"ja",
-        "text_split_method":"cut5","batch_size":1,"media_type":"wav","streaming_mode":2,"top_k":15,"top_p":1.0,"temperature":1.0,"speed_factor":1.0
-    })).send().await.map_err(|_|"GPT-SoVITS 请求失败，请检查本地语音服务")?;
-
-    if !response.status().is_success() {
-        return Err(format!("GPT-SoVITS 请求失败（{}）", response.status()));
-    }
+    let response =
+        request_stream(&runtime, text, message.emotion.as_deref().unwrap_or("calm")).await?;
 
     // 队列有界。被取消时发送端立即释放；阻塞播放器也会收到停止信号。
     let (tx, rx) = mpsc::channel(8);
@@ -393,7 +433,9 @@ mod tests {
     #[tokio::test]
     async fn superseded_playback_cancels_before_or_during_a_request() {
         let state = VoiceOutputState::default();
+        assert!(!state.busy());
         let first = state.begin();
+        assert!(state.busy());
         let second = state.begin();
         let mut ran = false;
         first
@@ -415,7 +457,9 @@ mod tests {
                 .is_ok()
         );
         assert!(second.stale());
+        assert!(!state.busy());
         assert!(!state.begin().stale());
+        assert!(!state.busy());
     }
 
     #[test]

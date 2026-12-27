@@ -81,6 +81,8 @@
 
 `voice_output.rs` 在已保存回复之后异步朗读。仅朗读已有的日文，`voice_reference.rs` 根据清单同时选定录音和日文转写。新语音打断旧的合成和播放。`gpt_sovits.rs` 管理本地服务和模型资源，只终止自己启动的子进程。没有扩展或设备时保留文字。详见[语音架构和扩展规划](PRODUCT_AND_VOICE_ARCHITECTURE.md)。
 
+`voice_manager.rs` 统一管理启动许可、显存保护、全屏暂停和空闲唤醒。`voice_vram.rs` 仅在启用语音和显存保护时读取本机整卡余量。普通测试用模拟时钟、虚拟读数和两个独立的测试进程，不会主动耗尽显存。在装有 NVIDIA 驱动的开发机上可运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib voice_vram::tests::local_driver_samples -- --ignored --nocapture` 确认连续采样。性能数据和候选引擎比较见[语音调研](TTS_RESEARCH.md)。
+
 `native_hit_test.rs`、`pet_interaction.rs`、`fullscreen_watch.rs` 分别处理点击穿透、桌宠交互和全屏策略。前端传逻辑尺寸，物理坐标按显示器缩放换算。托盘退出时需释放采集、播放和应用启动的本地服务。
 
 ## 7. 验证与发布

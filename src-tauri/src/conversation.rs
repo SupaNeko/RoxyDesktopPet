@@ -295,6 +295,15 @@ async fn process_message(
         PreparedTurn::prepare(&mut conn, content, trigger_type, started_at)
             .map_err(|e| e.to_string())?
     };
+    // 只改当轮提示。空闲时在请求对话模型之前唤醒语音，显存紧张时省掉日文朗读稿。
+    if turn.settings.voice_output_mode == "gpt_sovits"
+        && !app
+            .state::<crate::gpt_sovits::GptSoVitsState>()
+            .manager
+            .request()
+    {
+        turn.settings.voice_output_mode = "disabled".into();
+    }
     let _ = app.emit("mood-changed", turn.mood.view());
     if turn.settings.study_enabled && crate::intent::quick_quiz(content) {
         return crate::study_commands::practice(app, trigger_type).await;
@@ -363,7 +372,7 @@ pub async fn draft_scheduled_message(
     let (voice, mood) = {
         let conn = db_state.0.lock().await;
         let settings = db::get_settings(&conn).map_err(|e| e.to_string())?;
-        let voice = settings.voice_output_mode == "gpt_sovits"
+        let voice = crate::voice_manager::wants_speech(app, &settings)
             && (trigger_type != "tool_hook" || settings.tool_hook_voice_enabled);
         let mood = crate::mood::Mood::load(&conn, "main", chrono::Utc::now().timestamp_millis())
             .map_err(|e| e.to_string())?;

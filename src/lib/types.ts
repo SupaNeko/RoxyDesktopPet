@@ -7,6 +7,9 @@ export interface AppSettings {
   api_key_configured: boolean;
   voice_output_enabled: boolean;
   voice_output_mode: 'disabled' | 'gpt_sovits';
+  voice_vram_guard: boolean;
+  voice_pause_fullscreen: boolean;
+  voice_idle_minutes: number;
   microphone_device_name: string | null;
   asr_app_id: string;
   asr_api_key: string;
@@ -142,9 +145,26 @@ export interface VoiceRuntime {
   listening: boolean;
   output: {
     status:
-      'not_configured' | 'not_started' | 'unsupported_gpu' | 'starting' | 'available' | 'error';
+      | 'not_configured'
+      | 'not_started'
+      | 'unsupported_gpu'
+      | 'checking'
+      | 'starting'
+      | 'available'
+      | 'paused_vram'
+      | 'paused_fullscreen'
+      | 'idle'
+      | 'error';
     detail: string;
     gpu: string | null;
+    memory: {
+      total_mib: number;
+      free_mib: number;
+      pause_mib: number;
+      resume_mib: number;
+    } | null;
+    monitor_unavailable: boolean;
+    external: boolean;
   } | null;
 }
 

@@ -158,7 +158,7 @@ async fn feedback(app: &AppHandle, record: &QuizRecord, session: &str) -> Result
         (
             settings.study_continuous_enabled,
             db::enabled_group_all_mastered(&conn).map_err(|e| e.to_string())?,
-            settings.voice_output_mode == "gpt_sovits",
+            crate::voice_manager::wants_speech(app, &settings),
             db::word_by_id(&conn, record.word_id).map_err(|e| e.to_string())?,
             crate::learning_store::profile(&conn).map_err(|e| e.to_string())?,
         )

@@ -40,6 +40,28 @@
   const stepBook = (step) => invoke('smoke_book_stage', { step });
   const waitBook = (step) => waitFor('魔法书同步 ' + step, async () => (await stepBook()) >= step);
   const positionBook = (movePanel = false) => invoke('smoke_book_position', { movePanel });
+  async function checkVoicePolicy() {
+    button('语音').click();
+    await waitFor('语音设置', () => find('.voice-modes input[value=gpt_sovits]'));
+    find('.voice-modes input[value=gpt_sovits]').click();
+    await waitFor('语音资源管理', () => find('.resource-options .idle-time input'));
+    const [guard, fullscreen] = document.querySelectorAll('.resource-options input[type=checkbox]');
+    requireState(guard.checked && !fullscreen.checked, '显存和全屏保护默认值不正确');
+    fullscreen.click();
+    input('.resource-options .idle-time input', '15');
+    // 仅保存策略，不在隐藏窗口测试中启动真实模型。
+    find('.voice-modes input[value=disabled]').click();
+    await waitFor('关闭朗读', () => !find('.resource-options'));
+    button('保存设置').click();
+    await waitFor('保存资源策略', async () => {
+      const saved = await invoke('get_settings');
+      return saved.voice_output_mode === 'disabled' && saved.voice_vram_guard &&
+        saved.voice_pause_fullscreen && saved.voice_idle_minutes === 15 &&
+        !find('fieldset').disabled;
+    });
+    const runtime = await invoke('get_voice_runtime', { checkOutput: false });
+    requireState(runtime.output === null, '只查麦克风时不应返回显卡信息');
+  }
   async function checkLocalActions() {
     const fixture = await invoke('smoke_action_fixture');
     button('本地插件').click();
@@ -298,6 +320,7 @@
           '主会话完成',
           async () => (await invoke('list_main_session_history', { limit: 10 })).length === 2,
         );
+        await checkVoicePolicy();
         await checkLocalActions();
         button('日语学习').click();
         await waitFor('内置词本', () => find('.study')?.textContent.includes('日常日语'));

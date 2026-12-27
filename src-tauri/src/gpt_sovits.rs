@@ -9,7 +9,6 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-const HEALTH_URL: &str = "http://127.0.0.1:9880/docs";
 const EXPECTED_MODEL_VERSION: &str = "v2ProPlus";
 
 #[derive(Debug, Deserialize)]
@@ -23,6 +22,10 @@ struct VoiceBundleManifest {
 }
 
 pub struct GptSoVitsState {
+    pub manager: crate::voice_manager::VoiceManager,
+    port: u16,
+    #[cfg(test)]
+    test_config: Option<PathBuf>,
     inner: Mutex<Runtime>,
     start: Mutex<()>,
     gpu: tokio::sync::OnceCell<String>,
@@ -31,6 +34,7 @@ pub struct GptSoVitsState {
 
 struct Runtime {
     child: Option<Child>,
+    checked_python: Option<PathBuf>,
     status: String,
     detail: String,
 }
@@ -40,19 +44,49 @@ pub struct VoiceRuntimeStatus {
     pub status: String,
     pub detail: String,
     pub gpu: Option<String>,
+    pub memory: Option<crate::voice_vram::Memory>,
+    pub monitor_unavailable: bool,
+    pub external: bool,
 }
 
 impl Default for GptSoVitsState {
     fn default() -> Self {
         Self {
+            manager: Default::default(),
+            port: 9880,
+            #[cfg(test)]
+            test_config: None,
             start: Mutex::default(),
             gpu: tokio::sync::OnceCell::new(),
             closing: AtomicBool::new(false),
             inner: Mutex::new(Runtime {
                 child: None,
+                checked_python: None,
                 status: "not_configured".into(),
                 detail: "请将洛琪希语音扩展包解压到程序目录下的 voice 文件夹".into(),
             }),
+        }
+    }
+}
+
+impl GptSoVitsState {
+    pub fn tts_url(&self) -> String {
+        format!("http://127.0.0.1:{}/tts", self.port)
+    }
+
+    #[cfg(test)]
+    pub fn isolated(directory: &Path) -> Self {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = directory.join("tts_infer.yaml");
+        std::fs::copy(load_bundle().unwrap().config, &config).unwrap();
+        Self {
+            port,
+            test_config: Some(config),
+            ..Self::default()
         }
     }
 }
@@ -108,6 +142,10 @@ fn load_bundle() -> Result<VoiceBundle, String> {
     resolve_bundle(&root, &app, manifest)
 }
 
+pub fn check_bundle() -> Result<(), String> {
+    load_bundle().map(|_| ())
+}
+
 fn resolve_bundle(
     root: &Path,
     app: &Path,
@@ -136,14 +174,8 @@ fn resolve_bundle(
 }
 
 async fn nvidia_gpu() -> Result<String, String> {
-    let mut command = Command::new("nvidia-smi");
-    command.kill_on_drop(true);
-    command.args([
-        "--query-gpu=name,driver_version,memory.total",
-        "--format=csv,noheader,nounits",
-    ]);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
+    let mut command = crate::voice_vram::nvidia_command();
+    command.arg("--query-gpu=name,driver_version");
     let output = tokio::time::timeout(Duration::from_secs(5), command.output())
         .await
         .map_err(|_| "NVIDIA 驱动检测超时")?
@@ -160,7 +192,10 @@ async fn nvidia_gpu() -> Result<String, String> {
     if line.is_empty() {
         Err("未检测到可用的 NVIDIA GPU".into())
     } else {
-        Ok(line)
+        Ok(match line.rsplit_once(',') {
+            Some((name, version)) => format!("{} · 驱动 {}", name.trim(), version.trim()),
+            None => line,
+        })
     }
 }
 
@@ -181,12 +216,12 @@ pub fn local_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-async fn health_available() -> bool {
+async fn health_available(state: &GptSoVitsState) -> bool {
     let Ok(client) = local_client() else {
         return false;
     };
     client
-        .get(HEALTH_URL)
+        .get(format!("http://127.0.0.1:{}/docs", state.port))
         .timeout(Duration::from_millis(800))
         .send()
         .await
@@ -220,40 +255,47 @@ async fn python_cuda_check(python: &Path, root: &Path) -> Result<String, String>
 }
 
 pub async fn status(state: &GptSoVitsState) -> VoiceRuntimeStatus {
-    let gpu = match gpu_name(state).await {
-        Ok(gpu) => gpu,
-        Err(detail) => {
-            return VoiceRuntimeStatus {
-                status: "unsupported_gpu".into(),
-                detail,
-                gpu: None,
-            }
-        }
+    let gpu = gpu_name(state).await;
+    let bundle = load_bundle();
+    let available = gpu.is_ok() && bundle.is_ok() && health_available(state).await;
+    let snapshot = state.manager.snapshot();
+    let mut inner = state.inner.lock().await;
+    let owned = inner
+        .child
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+    let (status, detail) = if let Err(error) = &gpu {
+        ("unsupported_gpu", error.clone())
+    } else if let Err(error) = bundle {
+        ("not_configured", error)
+    } else if let Some(paused) = snapshot.pause() {
+        paused
+    } else if available {
+        ("available", "GPT-SoVITS 本地推理服务已就绪".into())
+    } else if inner.status == "available" || inner.status == "not_configured" {
+        ("not_started", "本地语音服务尚未启动".into())
+    } else {
+        (inner.status.as_str(), inner.detail.clone())
     };
-    if let Err(detail) = load_bundle() {
-        return VoiceRuntimeStatus {
-            status: "not_configured".into(),
-            detail,
-            gpu: Some(gpu),
-        };
-    }
-    if health_available().await {
-        return VoiceRuntimeStatus {
-            status: "available".into(),
-            detail: "GPT-SoVITS 本地推理服务已就绪".into(),
-            gpu: Some(gpu),
-        };
-    }
-    let inner = state.inner.lock().await;
     VoiceRuntimeStatus {
-        status: inner.status.clone(),
-        detail: inner.detail.clone(),
-        gpu: Some(gpu),
+        status: status.into(),
+        detail,
+        gpu: gpu.ok(),
+        memory: snapshot.memory(),
+        monitor_unavailable: snapshot.unavailable(),
+        external: available && !owned,
     }
 }
 
 /// 确认服务可用，同时返回这次加载选中的参考目录，避免为同一句话重复读取清单。
 pub async fn ensure(state: &GptSoVitsState) -> Result<PathBuf, String> {
+    if state.closing.load(Ordering::Acquire) {
+        return Err("应用正在退出".into());
+    }
+    state.manager.while_active(ensure_serialized(state)).await
+}
+
+async fn ensure_serialized(state: &GptSoVitsState) -> Result<PathBuf, String> {
     let _guard = state.start.lock().await;
     if state.closing.load(Ordering::Acquire) {
         return Err("应用正在退出".into());
@@ -263,6 +305,7 @@ pub async fn ensure(state: &GptSoVitsState) -> Result<PathBuf, String> {
         Err(error) => {
             log_error!("语音扩展启动失败：{error}");
             let mut inner = state.inner.lock().await;
+            inner.checked_python = None;
             inner.status = if error.contains("未检测到 NVIDIA") || error.contains("NVIDIA 驱动")
             {
                 "unsupported_gpu".into()
@@ -286,7 +329,7 @@ async fn ensure_inner(state: &GptSoVitsState) -> Result<PathBuf, String> {
         config,
         references,
     } = load_bundle()?;
-    if health_available().await {
+    if health_available(state).await {
         let mut inner = state.inner.lock().await;
         inner.status = "available".into();
         inner.detail = format!("GPT-SoVITS 已就绪，GPU：{gpu}");
@@ -295,27 +338,44 @@ async fn ensure_inner(state: &GptSoVitsState) -> Result<PathBuf, String> {
     let root = extension_root();
 
     // 旧播放取消时，已启动的加载进程仍可能在预热。复用进程且继续等到健康检查通过。
-    let running = {
+    let (running, checked) = {
         let mut inner = state.inner.lock().await;
-        match inner.child.as_mut() {
+        let running = match inner.child.as_mut() {
             Some(child) => child.try_wait().map_err(|e| e.to_string())?.is_none(),
             None => false,
-        }
+        };
+        (running, inner.checked_python.as_ref() == Some(&python))
     };
     if !running {
-        let cuda = python_cuda_check(&python, &root).await?;
+        // 同一次桌宠运行、同一个解释器只做一次成功的 CUDA 自检。任何启动失败都会失效。
+        // 仅缓存路径，不保留导入 torch 的进程、CUDA 上下文或模型权重。
+        if !checked {
+            let mut inner = state.inner.lock().await;
+            inner.status = "starting".into();
+            inner.detail = "正在检查语音扩展的 CUDA 环境".into();
+            drop(inner);
+            let cuda = python_cuda_check(&python, &root).await?;
+            log_info!("语音扩展 CUDA 自检通过，版本为 {cuda}");
+        }
         let mut inner = state.inner.lock().await;
         if state.closing.load(Ordering::Acquire) {
             return Err("应用正在退出".into());
         }
         let mut command = Command::new(&python);
+        #[cfg(test)]
+        let config = state.test_config.clone().unwrap_or(config);
+        #[cfg(test)]
+        command
+            .env("HF_HUB_OFFLINE", "1")
+            .env("TRANSFORMERS_OFFLINE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
         // api_v2.py 及其内部模块（TTS.py / sv.py 等）大量依赖 os.getcwd() 定位
         // GPT_SoVITS 包和模型路径，官方约定 cwd 必须是 GPT-SoVITS 仓库根目录。
         let sovits_dir = api.parent().ok_or("语音扩展 API 路径无效")?.to_path_buf();
         command
             .current_dir(&sovits_dir)
             .arg(&api)
-            .args(["-a", "127.0.0.1", "-p", "9880", "-c"])
+            .args(["-a", "127.0.0.1", "-p", &state.port.to_string(), "-c"])
             .arg(&config)
             .stdin(Stdio::null())
             // 扩展进程可能直接打印待合成文本，不把原始输出追加到应用日志。
@@ -330,9 +390,10 @@ async fn ensure_inner(state: &GptSoVitsState) -> Result<PathBuf, String> {
                 .spawn()
                 .map_err(|error| format!("启动 GPT-SoVITS 失败：{error}"))?,
         );
+        inner.checked_python = Some(python);
         inner.status = "starting".into();
-        inner.detail = format!("正在加载 v2ProPlus 模型，{cuda}");
-        log_info!("语音推理进程已启动，CUDA 版本为 {cuda}");
+        inner.detail = "正在加载 v2ProPlus 模型，首次启动可能需要几十秒".into();
+        log_info!("语音推理进程已启动，复用本次运行的 CUDA 自检={checked}");
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -340,7 +401,7 @@ async fn ensure_inner(state: &GptSoVitsState) -> Result<PathBuf, String> {
         if state.closing.load(Ordering::Acquire) {
             return Err("应用正在退出".into());
         }
-        if health_available().await {
+        if health_available(state).await {
             let mut inner = state.inner.lock().await;
             inner.status = "available".into();
             inner.detail = format!("GPT-SoVITS 已就绪，GPU：{gpu}");
@@ -374,15 +435,28 @@ async fn ensure_inner(state: &GptSoVitsState) -> Result<PathBuf, String> {
 
 /// 仅回收本进程创建的子进程。复用的本地服务或相同 Python 路径下的其他任务不归本应用管理。
 pub async fn shutdown(state: &GptSoVitsState) {
-    state.closing.store(true, Ordering::Release);
+    if state.closing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    state.manager.close().await;
+    release(state).await;
+}
+
+/// 暂停先撤销启动许可，再和启动任务串行回收。只有退出应用会永久关闭许可。
+pub async fn release(state: &GptSoVitsState) {
+    let _guard = state.start.lock().await;
     let child = {
         let mut inner = state.inner.lock().await;
         inner.status = "not_started".into();
+        inner.detail = "本地语音服务已停止".into();
         inner.child.take()
     };
     if let Some(mut child) = child {
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            Ok(Ok(_)) => log_info!("已回收桌宠启动的语音进程"),
+            _ => log_warn!("未能确认语音进程已退出"),
+        }
     }
 }
 
@@ -442,5 +516,48 @@ mod tests {
         let state = GptSoVitsState::default();
         shutdown(&state).await;
         assert_eq!(ensure(&state).await.unwrap_err(), "应用正在退出");
+    }
+
+    #[tokio::test]
+    async fn temporary_release_reaps_only_the_owned_process() {
+        use tokio::io::AsyncReadExt;
+        // 让测试程序的副本临时充当两个相同路径的服务。测试失败时也会随句柄销毁。
+        if std::env::var_os("ROXY_TEST_VOICE_CHILD").is_some() {
+            std::thread::sleep(Duration::from_secs(20));
+            return;
+        }
+        let launch = || {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            #[cfg(windows)]
+            command.creation_flags(0x08000000);
+            command
+                .args([
+                    "--exact",
+                    "gpt_sovits::tests::temporary_release_reaps_only_the_owned_process",
+                ])
+                .env("ROXY_TEST_VOICE_CHILD", "1")
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let state = GptSoVitsState::default();
+        let mut other = launch();
+        for _ in 0..2 {
+            let mut child = launch();
+            let mut pipe = child.stdout.take().unwrap();
+            state.inner.lock().await.child = Some(child);
+            release(&state).await;
+            tokio::time::timeout(Duration::from_secs(3), pipe.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(state.inner.lock().await.child.is_none());
+            assert!(!state.closing.load(Ordering::Acquire));
+            assert!(other.try_wait().unwrap().is_none());
+        }
+        shutdown(&state).await;
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().await.unwrap();
     }
 }

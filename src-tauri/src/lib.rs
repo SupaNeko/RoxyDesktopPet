@@ -59,8 +59,10 @@ mod tool_hook_config;
 mod turns;
 mod usage;
 mod voice_commands;
+mod voice_manager;
 mod voice_output;
 mod voice_reference;
+mod voice_vram;
 
 use std::{
     collections::VecDeque,
@@ -312,9 +314,9 @@ pub fn run() {
     let mut db = db::open(&db_path).expect("打开本地数据库失败");
     learning_store::install(&mut db).expect("初始化日语词本失败");
     log_info!("数据库已打开：{}", db_path.display());
-    let voice_enabled = db::get_settings(&db)
-        .ok()
-        .is_some_and(|settings| settings.voice_output_mode == "gpt_sovits");
+    let voice_policy = db::get_settings(&db)
+        .map(|settings| voice_manager::Policy::from(&settings))
+        .unwrap_or_default();
     let (model, asr_env) = config::load();
     let mcp_servers = db::list_mcp_servers(&db).unwrap_or_default();
 
@@ -325,9 +327,7 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
-            if voice_enabled {
-                voice_commands::start_gpt_sovits(app.handle().clone());
-            }
+            voice_manager::start(app.handle().clone(), voice_policy);
             global_input::start_listener(app.handle().clone());
             // 真实鼠标事件驱动透明像素穿透，避免轮询。
             global_input::ensure_hooks();
@@ -529,6 +529,9 @@ pub fn run() {
         .expect("运行 RoxyDesktopPet 失败")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<voice_output::VoiceOutputState>().stop();
+                let voice = app.state::<gpt_sovits::GptSoVitsState>();
+                tauri::async_runtime::block_on(gpt_sovits::shutdown(voice.inner()));
                 app.state::<action_book::ActionBook>().save();
                 app.state::<local_actions::LocalActions>().shutdown();
             }

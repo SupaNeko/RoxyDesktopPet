@@ -32,15 +32,6 @@ pub async fn get_voice_runtime(
     })
 }
 
-pub fn start_gpt_sovits(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<crate::gpt_sovits::GptSoVitsState>();
-        if let Err(error) = crate::gpt_sovits::ensure(state.inner()).await {
-            log_error!("启动 GPT-SoVITS 失败： {error}");
-        }
-    });
-}
-
 #[tauri::command]
 pub async fn test_voice_output(app: AppHandle, emotion: Option<String>) -> Result<(), String> {
     crate::voice_output::test(&app, emotion.as_deref().unwrap_or("calm")).await

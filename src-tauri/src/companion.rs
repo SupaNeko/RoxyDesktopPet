@@ -549,7 +549,7 @@ pub async fn proactive(app: &AppHandle) -> Result<Option<Message>, String> {
         }
         (
             choose(&conn, chrono::Utc::now().timestamp_millis()).map_err(|e| e.to_string())?,
-            settings.voice_output_mode == "gpt_sovits",
+            crate::voice_manager::wants_speech(app, &settings),
         )
     };
     let Some(prompt) = prompt else {

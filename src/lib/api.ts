@@ -83,7 +83,7 @@ export async function sendMessage(content: string): Promise<Message> {
 
 export async function getVoiceRuntime(checkOutput: boolean): Promise<VoiceRuntime> {
   return inTauri()
-    ? invoke('get_voice_runtime', { checkOutput })
+    ? invoke<VoiceRuntime>('get_voice_runtime', { checkOutput })
     : { listening: false, output: checkOutput ? (await preview()).voiceOutput : null };
 }
 

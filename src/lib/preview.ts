@@ -60,6 +60,9 @@ export const voiceOutput: VoiceRuntime['output'] = {
   status: 'not_configured',
   detail: '语音硬件检测需要桌面应用',
   gpu: null,
+  memory: null,
+  monitor_unavailable: false,
+  external: false,
 };
 
 export async function reply(content: string): Promise<Message> {

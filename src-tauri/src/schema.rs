@@ -73,6 +73,9 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             "memory_observer_enabled INTEGER NOT NULL DEFAULT 1",
             "memory_observer_interval INTEGER NOT NULL DEFAULT 30",
             "voice_output_mode TEXT NOT NULL DEFAULT 'disabled'",
+            "voice_vram_guard INTEGER NOT NULL DEFAULT 1",
+            "voice_pause_fullscreen INTEGER NOT NULL DEFAULT 0",
+            "voice_idle_minutes INTEGER NOT NULL DEFAULT 0",
             "tool_hook_enabled INTEGER NOT NULL DEFAULT 0",
             "tool_hook_mode TEXT NOT NULL DEFAULT 'fixed'",
             "tool_hook_port INTEGER NOT NULL DEFAULT 34125",
@@ -303,6 +306,10 @@ mod tests {
             let conn = open(&path).unwrap();
             let settings = crate::db::get_settings(&conn).unwrap();
             assert_eq!(settings.user_name, "原名字");
+            assert!(settings.voice_vram_guard);
+            assert!(!settings.voice_pause_fullscreen);
+            assert_eq!(settings.voice_idle_minutes, 0);
+            assert_eq!(settings.voice_output_mode, "disabled");
             assert!(settings.study_isolated);
             assert_eq!(
                 settings.tool_hook_tool_texts.len(),
