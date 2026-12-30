@@ -51,6 +51,13 @@ node --test scripts/motion/scenes/raincloud.test.mjs
 
 更新云层时核对 `src/assets/pet/spell/cloud` 中的图集、锚点和分段。人物脚底和画幅取自 [standing-stage.json](../../src/assets/pet/standing-stage.json)，云层位置、遮挡区域和时间标定见 [scene.json](../../src/assets/pet/spell/scene.json)。
 
+## 让待办卷轴跟随法杖
+
+1. 录制固定机位、首尾同姿势的无帽站立素材。杖头先到画面左侧，停一小拍，再慢慢扫向右侧。底片只保留人物和法杖，卷轴、文字及星光留给前端。使用 `--merge none --atlas-edge 2048` 提取，按下文的 `--hatless` 流程导出到新目录。
+2. 检查脚底、头饰和法杖的最大范围。将图集、`animation.json` 和 `heads.json` 一起换到 [reminder/actor](../../src/assets/pet/reminder/actor)，在 [scene.json](../../src/assets/pet/reminder/scene.json) 调整画布 `stage`。显示比例和脚底坐标仍取自 [standing-stage.json](../../src/assets/pet/standing-stage.json)。
+3. `arrive` 指左侧卷轴出现的帧号。`sweep` 记录从左端停稳到右端停稳的若干组 `[帧号, 蓝宝石横坐标]`，帧号从零开始，横坐标用原片像素。跳过宝石在原地的小幅抖动，保持两列递增。收杖时不再添加标记。卷轴按实际画到的帧号在标记间插值。
+4. 在 `foreground` 用原片坐标圈出穿过帽檐的杖头和杖杆。逐段检查戴帽时杆身没有断开、帽檐上没有露出头发。再切换猫耳和无帽，核对杖尖没有被裁掉。用 `pnpm test` 核对图块、锚点和进度标记，原片变化时同步更新对应的帧号断言。
+
 ## 从单条原片切出看书循环
 
 以 640 × 640 的无帽站姿绿幕原片为例，使用 `--merge none --atlas-edge 2048` 并按下节导出无帽底片。保留一套完整的图集和头部定位，在 [reading/scene.json](../../src/assets/pet/reading/scene.json) 标记循环区间，不复制中间段的 WebP。

@@ -9,6 +9,7 @@ import { postureCycle, type RestPose, type SeatedPlayer } from './petPosture';
 import type { ControlPose } from './petControls';
 import { petSpeech, taskbarPeek } from './petPeek';
 import { readingPlayer } from './petReading';
+import { reminderDuration, reminderPlayer, type Reveal } from './petReminder';
 import { playSeated, seatedCanvas, seatedDuration } from './petSeated';
 import { playSpell, spellDuration } from './petSpell';
 import type { StandingPlayer } from './petStanding';
@@ -295,6 +296,14 @@ export function playPetIdle(
   load();
   return {
     speech,
+    remind(reveal: Reveal) {
+      if (closed || document.hidden || reduced.matches) return;
+      return cycle.remind({
+        duration: reminderDuration,
+        // 换姿势、拖动或读图失败只结束人物动作，不得让正文卡在半张纸里。
+        play: (signal) => perform(reminderPlayer(reveal), signal).finally(() => reveal(1)),
+      });
+    },
     twitch: head.twitch,
     tap() {
       cycle.finishReading();

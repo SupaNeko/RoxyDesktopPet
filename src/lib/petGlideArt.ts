@@ -1,5 +1,5 @@
 import baseUrl from '../assets/pet/glide/base.webp';
-import { attachHead, type HeadPlayback } from './petHead';
+import type { HeadPlayback } from './petHead';
 import type { GlidePose, BraidPose } from './petGlideMotion';
 
 type Context = CanvasRenderingContext2D;
@@ -327,6 +327,36 @@ function glideActor(core: HTMLImageElement) {
     c.restore();
   }
 
+  // 大头是偏侧脸。耳廓在同一张原稿里画，近耳更宽一些，远耳向外让开呆毛。
+  // 局部原点在发际线内，耳尖朝局部右上方。耳壳、内耳和绒毛绕耳根整片转动。
+  const ear = {
+    edge: path('M-200 29 C-165 -91 -17 -248 117 -270 Q162 -278 169 -234 C193 -97 151 90 37 145 L-80 150 Z'),
+    fur: path('M-184 28 C-143 -96 -1 -236 119 -257 Q149 -263 155 -229 C175 -98 138 75 29 132 L-70 135Z'),
+    rim: path('M-161 -17 C-94 -161 42 -239 119 -257 Q148 -262 155 -226 C133 -255 93 -237 53 -201 L65 -218 Q5 -182 -21 -136 L-14 -160 Q-111 -80 -161 -17Z'),
+    fold: path('M-112 -7 C-53 -142 93 -234 119 -223 C151 -210 157 -19 54 80Z'),
+    pink: path('M-94 -14 C-40 -134 99 -223 116 -211 C139 -199 140 -28 50 65Z'),
+    light: path('M-65 -30 Q-4 -152 110 -194 Q132 -108 70 38Z'),
+    fluff: path('M-132 26 Q-133 -44 -72 -102 L-73 -71 Q-21 -130 60 -122 L26 -98 Q78 -99 112 -46 L78 -49 Q109 -26 102 37 Q72 60 27 74Z'),
+    tuft: path('M-121 25 Q-118 -33 -84 -71 L-85 -42 Q-37 -105 26 -109 L-4 -86 Q46 -93 88 -57 L53 -60 Q92 -33 93 27 L32 62Z'),
+    shadow: path('M-112 28 Q-81 -54 -16 -70 L-40 -42 Q-5 -56 33 -39 Q-9 -30 -29 -5 L4 -11 L-14 27Z'),
+  };
+  function drawEar(c: Context, far: boolean, angle: number) {
+    c.save();
+    c.translate(far ? 645 : 1193, far ? 365 : 351);
+    c.rotate((angle * PI) / 180);
+    if (far) c.scale(-0.9, 0.94);
+    fill(c, ear.edge, ink);
+    fill(c, ear.fur, gradient(c, 12, -257, 10, -15, '#92a1ff', hair, shade));
+    fill(c, ear.rim, '#c6d5ff');
+    fill(c, ear.fold, '#3c3b8b');
+    fill(c, ear.pink, gradient(c, 82, -207, 62, -27, '#dc818d', '#ffb3ae'));
+    fill(c, ear.light, '#ffc7bc');
+    fill(c, ear.fluff, '#694c80');
+    fill(c, ear.tuft, '#fff4e2');
+    fill(c, ear.shadow, '#f0cecb');
+    c.restore();
+  }
+
   return function draw(
     c: Context,
     p: GlidePose,
@@ -346,14 +376,17 @@ function glideActor(core: HTMLImageElement) {
     c.translate(-943, -921);
     c.imageSmoothingEnabled = true;
     c.imageSmoothingQuality = 'high';
+    if (head?.style === 'cat') {
+      const angles = head.sampleEars?.();
+      drawEar(c, true, angles?.left ?? 0);
+      drawEar(c, false, angles?.right ?? 0);
+    }
     c.drawImage(core, 0, 0, 1536, 1000);
     drawEye(c, 0, p);
     drawEye(c, 1, p);
     cowlick(c, p);
     braidLeft(c, p.left);
     braidRight(c, p.right);
-    // 同一对耳朵和开合时钟。耳根落在 Q 版发际线的后面，镜像在角色坐标系外统一完成。
-    if (head?.style === 'cat') attachHead(c, 'cat', [995, 637, 1.6, 0.05], head.sampleEars?.());
     c.restore();
   };
 }

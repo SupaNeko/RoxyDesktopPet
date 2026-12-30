@@ -61,6 +61,7 @@ fn smoke_pet_motion(
     tapped: Option<bool>,
     playing: Option<bool>,
     speaking: Option<bool>,
+    reminder: Option<u32>,
     points: Option<Vec<[f64; 2]>>,
 ) -> Vec<bool> {
     assert_eq!(window.label(), "pet");
@@ -72,6 +73,18 @@ fn smoke_pet_motion(
     }
     if tapped == Some(true) {
         window.emit_to("pet", "pet-tapped", ()).unwrap();
+    }
+    if let Some(index) = reminder {
+        // 用同一条通知链路覆盖连续到期、重复投递和普通回复的恢复，不创建真实待办。
+        let message = json!({
+            "id": format!("notice-{index}"),
+            "trigger_type": if index == 0 { "user_text" } else { "reminder_due" },
+            "content": format!("临时消息 <b>{index}</b>"),
+            "japanese_text": "読み上げ専用",
+            "created_at": 1700000000000_u64,
+            "emotion": "calm"
+        });
+        window.emit_to("pet", "assistant-message", message).unwrap();
     }
     if let Some(speaking) = speaking {
         let state = if speaking { "speaking" } else { "listening" };

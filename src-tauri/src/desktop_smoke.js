@@ -41,6 +41,47 @@
   const stepBook = (step) => invoke('smoke_book_stage', { step });
   const waitBook = (step) => waitFor('魔法书同步 ' + step, async () => (await stepBook()) >= step);
   const positionBook = (movePanel = false) => invoke('smoke_book_position', { movePanel });
+  async function checkReminder() {
+    const send = (reminder) => invoke('smoke_pet_motion', { reminder });
+    const open = (id) => find('.reminder-scroll[data-phase="open"] p')?.textContent === '临时消息 <b>' + id + '</b>';
+    const replied = () => find('.speech-body p')?.textContent === '临时消息 <b>0</b>';
+    await send(0);
+    await waitFor('普通消息仍使用气泡', replied);
+    await send(1);
+    await send(1);
+    await send(2);
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      await waitFor('站立挥杖展开纸面', () => {
+        const roll = find('.reminder-scroll[data-phase="opening"]');
+        const percent = parseFloat(roll?.style.getPropertyValue('--shown'));
+        return find('.pet canvas')?.dataset.pose === 'reminder' && percent > 5 && percent < 95;
+      });
+      requireState(!find('.reminder-scroll [data-interactive]'), '半开的纸卷挡住了鼠标');
+    }
+    await waitFor('到期提醒展开', () => open(1));
+    requireState(!find('.speech-bubble'), '提醒和气泡同时显示');
+    requireState(!find('.reminder-scroll b'), '提醒内容被当成网页');
+    requireState(!find('.reminder-scroll').textContent.includes('読み上げ専用'), '提醒混入了语音稿');
+    const count = find('.reminder-scroll .more')?.textContent;
+    requireState(count?.includes('（2）'), '重复投递后应剩下一条提醒和一条聊天，实际为 ' + count);
+    const hit = async (element) => {
+      const box = element.getBoundingClientRect();
+      const points = [[(box.left + box.width / 2) * devicePixelRatio,
+        (box.top + box.height / 2) * devicePixelRatio]];
+      return (await invoke('smoke_pet_motion', { points }))[0];
+    };
+    await waitFor('提醒的下一条可点', () => hit(find('.reminder-scroll .more')));
+    const more = find('.reminder-scroll .more');
+    more.click();
+    more.click();
+    await waitFor('第二张卷轴不被连点跳过', () => open(2));
+    await waitFor('提醒的关闭按钮可点', () => hit(find('.reminder-scroll .close')));
+    find('.reminder-scroll .close').click();
+    await waitFor('关闭后恢复原消息和站姿', () => !find('.reminder-scroll') && replied() &&
+      !find('.pet canvas').dataset.pose);
+    find('.bubble-close').click();
+    await waitFor('消息队列已清空', () => !find('.speech-bubble'));
+  }
   async function checkVoicePolicy() {
     button('语音').click();
     await waitFor('语音设置', () => find('.voice-modes input[value=gpt_sovits]'));
@@ -252,6 +293,19 @@
           '插件文字被解释或前一次进度未替换',
         );
         find('.bubble-close')?.click();
+        // 在魔法书试运行产生更多通知前验收独立队列，只模拟可见性，不显示测试窗口。
+        {
+          const previous = Object.getOwnPropertyDescriptor(document, 'hidden');
+          Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+          document.dispatchEvent(new Event('visibilitychange'));
+          try {
+            await checkReminder();
+          } finally {
+            if (previous) Object.defineProperty(document, 'hidden', previous);
+            else delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+          }
+        }
         await waitFor('魔法书出现', () => find('.magic-book[aria-expanded="false"]'));
         const flip = (open) =>
           waitFor(
@@ -417,8 +471,13 @@
             await waitFor('单击变成猫耳大头', () => pose('gliding') && canvas.dataset.head === 'cat');
             requireState(['left','right'].includes(canvas.dataset.direction), 'Q 版缺少朝向');
             await checkHits('Q 版', [[242, 500], [242, 575], [210, 180], [22, 404]], 'true,false,false,false');
+            // 两个点都位于新耳廓内、原站姿耳朵之外。翻面或快速摆耳时也应可点击。
+            const glideEars = [[124, 341], [360, 341]];
+            await checkHits('大头专属双耳', glideEars, 'true,true');
             await selectHead('bare', 'gliding');
+            await checkHits('大头摘耳恢复穿透', glideEars, 'false,false');
             await selectHead('cat', 'gliding');
+            await checkHits('大头恢复双耳', glideEars, 'true,true');
             requireState((await taskbar(false)).center === before.center, '用户开口期间大头仍在移动');
             await invoke('smoke_pet_motion', { tapped: true });
             await waitFor('再次单击还原探头', () => pose('peeking') && !canvas.dataset.direction);

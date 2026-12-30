@@ -15,8 +15,13 @@ export interface PetDrop {
 }
 
 // 施法占用原定的站立时间。看书有自己的倒计时，收书请求和立即中止分开传递。
+interface StandingGesture {
+  reading?: false;
+  duration: number;
+  play(signal: AbortSignal): Promise<void>;
+}
 type StandingAction =
-  | { reading?: false; duration: number; play(signal: AbortSignal): Promise<void> }
+  | StandingGesture
   | { reading: true; play(signal: AbortSignal, finish: AbortSignal): Promise<void> };
 
 function minutes([min, max]: number[], random: () => number) {
@@ -82,10 +87,9 @@ export function postureCycle(
   }
 
   // 手选和自动触发共用同一个播放器、收书信号和时钟。
-  async function playAction(action: StandingAction) {
+  async function playAction(action: StandingAction, controller = new AbortController()) {
     clearTimeout(idleTimer);
-    previous = action;
-    const controller = new AbortController();
+    if (actions.includes(action)) previous = action;
     playing = controller;
     let remaining: number | undefined;
     try {
@@ -310,6 +314,20 @@ export function postureCycle(
     drag,
     select,
     finishReading,
+    // 到期提醒只在站稳时配手势。它不参与随机轮换，也不占用看书、变身或换姿势的画布。
+    remind(action: StandingGesture) {
+      if (
+        target !== 'standing' || playing || dragging || transitioning || requested ||
+        active.signal.aborted || performance.now() + action.duration > changeAt
+      ) return;
+      const controller = new AbortController();
+      void playAction(action, controller);
+      return () => {
+        if (playing !== controller) return;
+        stopAction();
+        scheduleAction();
+      };
+    },
     wake() {
       if (seated?.kind === 'dozing') seated.wake.abort('tap');
     },

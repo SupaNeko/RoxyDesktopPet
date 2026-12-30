@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import MagicBook from './MagicBook.svelte';
+  import ReminderScroll from './ReminderScroll.svelte';
   import { ListTodo, Send, X } from 'lucide-svelte';
   import {
     answerQuiz,
@@ -23,6 +24,7 @@
   import { glideHeight, transformHeight } from '../lib/petGlide';
   import { petStage } from '../lib/petClip';
   import { standingStage } from '../lib/petStanding';
+  import { reminderStage } from '../lib/petReminder';
   import {
     present,
     advance,
@@ -112,6 +114,7 @@
   // 进度只改文字，不能每秒重置气泡的关闭计时。终态切换类型后重新给足阅读时间。
   const activeId = $derived(active?.id);
   const activeKind = $derived(active?.trigger_type);
+  const reminderId = $derived(activeKind === 'reminder_due' ? activeId : undefined);
   $effect(() => {
     // 麦克风捕获到用户说话时就收书，不等转写完成。待听、主动气泡和桌宠自己的朗读不算用户开口。
     const userActive = thinking || composerVisible ||
@@ -125,7 +128,7 @@
   });
   const quizDeadline = $derived(active?.quiz ? active.created_at + quizSeconds * 1000 : null);
   $effect(() => {
-    if (!activeId) return;
+    if (!activeId || reminderId) return;
     let ms = quizDeadline === null ? bubbleSeconds * 1000 : Math.max(1, quizDeadline - Date.now());
     if (hasQueued && (quizDeadline === null || answer?.correct != null)) {
       ms = Math.min(
@@ -358,7 +361,21 @@
     </div>
   {/if}
 
-  {#if active || thinking}
+  {#if reminderId && active}
+    {#key reminderId}
+      <ReminderScroll
+        content={active.content}
+        summon={(reveal) => motion?.remind(reveal)}
+        clearance={pose === 'standing'
+          ? (reminderStage.height - reminderStage.inset - petStage.height + petStage.inset) * scale
+          : 0}
+        waiting={queue.length}
+        seconds={bubbleSeconds}
+        {mousePassthrough}
+        {next}
+      />
+    {/key}
+  {:else if active || thinking}
     <div class="speech-bubble" data-interactive>
       <div class="speech-body" aria-live="polite">
         <p>{active?.content ?? '正在想…'}</p>
@@ -396,6 +413,9 @@
     style:--action-width={standingStage.width * scale + 'px'}
     style:--action-height={standingStage.height * scale + 'px'}
     style:--action-inset={standingStage.inset * scale + 'px'}
+    style:--reminder-width={reminderStage.width * scale + 'px'}
+    style:--reminder-height={reminderStage.height * scale + 'px'}
+    style:--reminder-inset={reminderStage.inset * scale + 'px'}
     style:--standing-height={petStage.standingHeight * scale + 'px'}
     style:--pet-inset={petStage.inset * scale + 'px'}
     aria-label="洛琪希，打瞌睡时单击唤醒，看书时单击收书，任务栏上单击切换探头和 Q 版，双击输入消息"
@@ -544,6 +564,14 @@
   .pet :global(canvas[data-pose]) {
     bottom: 0;
     height: 100%;
+  }
+  /* 挥杖越过待机画幅，画布沿脚底扩展。卷轴提前留出高度，收杖后正文仍在原位。 */
+  .pet :global(canvas[data-pose='reminder']) {
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(var(--foot-inset) - var(--reminder-inset));
+    width: var(--reminder-width);
+    height: var(--reminder-height);
   }
   .pet canvas:not([hidden]) + img {
     opacity: 0;

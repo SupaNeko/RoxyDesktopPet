@@ -2,12 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import book from '../assets/pet/reading/actor/animation.json';
 import bookHeads from '../assets/pet/reading/actor/heads.json';
 import reading from '../assets/pet/reading/scene.json';
+import notice from '../assets/pet/reminder/actor/animation.json';
+import noticeHeads from '../assets/pet/reminder/actor/heads.json';
 import actor from '../assets/pet/spell/actor/animation.json';
 import heads from '../assets/pet/spell/actor/heads.json';
 import cloud from '../assets/pet/spell/cloud/animation.json';
 import scene from '../assets/pet/spell/scene.json';
 import { playSpell, spellCloud, spellDuration } from './petSpell';
 import { readingPlayer, readingTimeline } from './petReading';
+import { reminderPlayer, reminderProgress, reminderDuration, reminderStage } from './petReminder';
+import cue from '../assets/pet/reminder/scene.json';
+import viewport from '../assets/pet/standing-stage.json';
 import { standingStage, type StandingPlayer } from './petStanding';
 import type { PetHead } from './types';
 
@@ -52,6 +57,86 @@ function stage(play: StandingPlayer = playSpell, person = actor) {
   const start = () => play(canvas, controller.signal, head, begin, publish);
   return { start, controller, head, context, canvas, sheets, begin, publish, peak: () => peak };
 }
+
+describe('到期挥杖', () => {
+  it('保留每格原片时序和脚底，三种头型与杖头都在专用画布内', () => {
+    const { frames, rect, pages } = notice;
+    expect(frames).toHaveLength(145);
+    expect(noticeHeads.positions).toHaveLength(frames.length);
+    expect(noticeHeads.positions[0]).toEqual(noticeHeads.positions.at(-1));
+    let us = 0;
+    for (const [i, frame] of frames.entries()) {
+      const { page, x, y } = frame.sprite;
+      expect(frame.sourceFrame).toBe(i);
+      expect(frame.startUs).toBe(us);
+      expect(x + rect.width).toBeLessThanOrEqual(pages[page].width);
+      expect(y + rect.height).toBeLessThanOrEqual(pages[page].height);
+      expect(noticeHeads.positions[i].every(Number.isFinite)).toBe(true);
+      us += frame.durationUs;
+    }
+    expect(reminderDuration).toBe(us / 1000);
+    const { x, y, width, height } = noticeHeads.bounds;
+    const { anchor: [cx, cy], scale } = viewport;
+    const foot = reminderStage.height - reminderStage.inset;
+    expect(Math.max(cx - x, x + width - cx) * scale).toBeLessThan(reminderStage.width / 2);
+    expect((cy - y) * scale).toBeLessThan(foot);
+    expect((y + height - cy) * scale).toBeLessThan(reminderStage.inset);
+    expect(reminderStage.width * 1.5).toBeLessThanOrEqual(480);
+    expect(cue.foreground.flatMap((group) => group.frames)).toEqual(frames.map((f) => f.sourceFrame));
+  });
+
+  it('先把法杖移到左侧，再按实测位置从左往右展开，收杖时不倒卷', () => {
+    const values = notice.frames.map((_, i) => reminderProgress(i));
+    expect(values.slice(0, 34).every((v) => v === null)).toBe(true);
+    expect(values[34]).toBe(0);
+    expect(values[45]).toBe(0);
+    expect(values[62]).toBeCloseTo((218 - 98) / (469 - 98));
+    expect(values[71]).toBeCloseTo((293 - 98) / (469 - 98));
+    expect(values[88]).toBeLessThan(1);
+    expect(values.slice(89).every((v) => v === 1)).toBe(true);
+    const travel = values.filter((v) => v !== null);
+    expect(travel).toEqual([...travel].sort((a, b) => a - b));
+  });
+
+  it('按实际画出的帧同步，换头饰时不中断，结束后释放所有图集', async () => {
+    const reveal = vi.fn();
+    const { start, canvas, head, begin, peak, sheets, context, publish } =
+      stage(reminderPlayer(reveal), notice);
+    const work = start();
+    await vi.advanceTimersByTimeAsync(1290);
+    expect(canvas.dataset.pose).toBe('reminder');
+    expect(canvas.width).toBe(reminderStage.width * 2);
+    expect(canvas.height).toBe(reminderStage.height * 2);
+    expect(reveal).not.toHaveBeenCalled();
+    for (const style of ['cat', 'hat', 'bare'] as const) {
+      head.style = style;
+      await vi.advanceTimersByTimeAsync(460);
+      expect(canvas.dataset.head).toBe(style);
+      expect(reveal).toHaveBeenLastCalledWith(reminderProgress(publish.mock.calls.length - 1));
+    }
+    expect(context.clip).toHaveBeenCalled();
+    await vi.runAllTimersAsync();
+    await work;
+    expect(reveal).toHaveBeenLastCalledWith(1);
+    expect(begin).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledTimes(notice.frames.length);
+    expect(peak()).toBeLessThanOrEqual(2);
+    sheets.forEach((sheet) => expect(sheet.close).toHaveBeenCalledOnce());
+  });
+
+  it('拖动中断后不再驱动新卷轴', async () => {
+    const reveal = vi.fn();
+    const { start, controller } = stage(reminderPlayer(reveal), notice);
+    const work = start();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(reveal).toHaveBeenCalled();
+    const n = reveal.mock.calls.length;
+    controller.abort();
+    await expect(work).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.runAllTimersAsync();
+    expect(reveal).toHaveBeenCalledTimes(n);
+  });
+});
 
 describe('偷偷看书', () => {
   const [first, end] = reading.loop;

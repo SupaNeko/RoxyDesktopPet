@@ -3,11 +3,8 @@ import { earAngles } from './earMotion';
 import { clipPages, sprite, waitUntil, type AtlasPage, type Film } from './petAtlas';
 import { attachHead, loadHeads, type HeadPlayback } from './petHead';
 
-const { width, height, foot, scale, anchor } = stage;
-const density = 2;
-const left = width / 2 - anchor[0] * scale;
-const top = foot - anchor[1] * scale;
-export const standingStage = { width, height, inset: height - foot };
+const { scale, anchor } = stage;
+export const standingStage = { width: stage.width, height: stage.height, inset: stage.height - stage.foot };
 
 export interface StandingFrame {
   index: number;
@@ -23,10 +20,12 @@ export type StandingPlayer = (
 ) => Promise<void>;
 
 interface StandingScene {
-  pose: 'spell' | 'reading';
+  pose: 'spell' | 'reading' | 'reminder';
   actor: Film;
   positions: number[][];
   frames: Iterable<StandingFrame>;
+  viewport?: typeof standingStage;
+  presented?: (index: number) => void;
   still?: boolean;
   reactAt?: number;
   reactFrame?: number;
@@ -47,6 +46,10 @@ export async function playStanding(
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw Error('无法绘制站立动作');
   const { actor, positions, pose, overlay, frames } = scene;
+  const { width, height, inset } = scene.viewport ?? standingStage;
+  const density = 2;
+  const left = width / 2 - anchor[0] * scale;
+  const top = height - inset - anchor[1] * scale;
   const foreground = new Map<number, Path2D>();
   for (const group of scene.foreground ?? []) {
     const path = new Path2D(group.path);
@@ -94,8 +97,8 @@ export async function playStanding(
       }
       if (lastIndex === -1) {
         begin();
-        canvas.width = width * density;
-        canvas.height = height * density;
+        canvas.width = Math.round(width * density);
+        canvas.height = Math.round(height * density);
         canvas.dataset.pose = pose;
         canvas.hidden = false;
         ctx.imageSmoothingQuality = 'high';
@@ -144,6 +147,7 @@ export async function playStanding(
       }
       canvas.dataset.head = head.style;
       publish(ctx.getImageData(0, 0, canvas.width, canvas.height));
+      scene.presented?.(frame.index);
       await waitUntil(start + elapsedUs / 1000, signal);
     }
   } finally {

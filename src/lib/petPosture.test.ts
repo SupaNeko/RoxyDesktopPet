@@ -16,6 +16,69 @@ afterEach(() => {
 describe('动作切换', () => {
   const duration = (pose: 'standing' | 'seated') => restTime(pose, () => 0);
   const renderPose = async (pose: RestPose, _clip: Transition | null, _signal: AbortSignal) => pose;
+  it('到期手势在朗读期间播放，关闭、换姿势和隐藏窗口能立即收回画布', async () => {
+    vi.useFakeTimers();
+    const cycle = postureCycle(renderPose, () => 0);
+    const signals: AbortSignal[] = [];
+    const gesture = {
+      duration: 4000,
+      play: (signal: AbortSignal) => new Promise<void>((resolve) => {
+        signals.push(signal);
+        signal.addEventListener('abort', () => resolve());
+      }),
+    };
+    cycle.setBusy(true);
+    const finish = cycle.remind(gesture);
+    cycle.setBusy(true);
+    expect(signals[0].aborted).toBe(false);
+    expect(cycle.remind(gesture)).toBeUndefined();
+    finish?.();
+    expect(signals[0].aborted).toBe(true);
+    cycle.remind(gesture);
+    finish?.();
+    expect(signals[1].aborted).toBe(false);
+    cycle.setBusy(true, true);
+    expect(signals[1].aborted).toBe(true);
+    cycle.setBusy(false);
+    cycle.setBusy(true);
+    cycle.remind(gesture);
+    cycle.drag();
+    expect(signals[2].aborted).toBe(true);
+    expect(cycle.remind(gesture)).toBeUndefined();
+    cycle.drop(dock);
+    expect(cycle.remind(gesture)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cycle.remind(gesture)).toBeUndefined();
+    expect(signals).toHaveLength(3);
+    cycle.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('提醒不打断看书，不重排坐下倒计时，临近坐下时不再抢播手势', async () => {
+    vi.useFakeTimers();
+    const render = vi.fn(renderPose);
+    const book = {
+      reading: true as const,
+      play: (_: AbortSignal, finish: AbortSignal) =>
+        new Promise<void>((resolve) => finish.addEventListener('abort', () => resolve())),
+    };
+    const gesture = { duration: 4000, play: vi.fn(async () => {}) };
+    const cycle = postureCycle(render, () => 0, undefined, [book]);
+    cycle.select('reading');
+    cycle.setBusy(true);
+    expect(cycle.remind(gesture)).toBeUndefined();
+    cycle.finishReading();
+    await vi.advanceTimersByTimeAsync(1);
+    cycle.remind(gesture);
+    expect(gesture.play).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(duration('standing') - 2);
+    expect(cycle.remind(gesture)).toBeUndefined();
+    expect(render).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(render.mock.calls[0][0]).toBe('seated');
+    cycle.dispose();
+  });
+
   it('看书和施法共用空闲间隔，首次随机，连续待机优先换动作', async () => {
     vi.useFakeTimers();
     const order: string[] = [];
