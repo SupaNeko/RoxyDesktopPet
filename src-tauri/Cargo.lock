@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "roxydesktoppet"
-version = "0.1.11"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "calamine",
