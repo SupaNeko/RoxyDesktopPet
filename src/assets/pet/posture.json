@@ -1,7 +1,17 @@
 {
   "standingMinutes": [20, 40],
-  "spellMinutes": [6, 12],
+  "standingActionMinutes": [6, 12],
+  "reading": {
+    "minutes": [20, 40],
+    "scansPerPage": [2, 4],
+    "pauseMs": [2400, 4500]
+  },
   "seatedMinutes": [15, 30],
+  "seatedActions": {
+    "intervalMinutes": [3, 6],
+    "napMinutes": [2, 5],
+    "napChance": 0.6
+  },
   "taskbar": {
     "abovePx": 32,
     "overlapPx": 40,
@@ -15,6 +25,20 @@
     "raisedSeconds": [20, 40],
     "textMsPerChar": 180,
     "textMs": [2400, 12000]
+  },
+  "glide": {
+    "afterSeconds": [90, 180],
+    "minutes": [30, 60],
+    "speedPxPerSecond": [6, 13],
+    "moveSeconds": [4, 11],
+    "pauseSeconds": [1.2, 6],
+    "legsBeforeTurn": [4, 9],
+    "blinkSeconds": [2.8, 6.2],
+    "turnMs": 720,
+    "transformMs": 520,
+    "frameRate": 30,
+    "width": 144,
+    "checkSeconds": 2
   },
   "transitions": {
     "seated": { "clip": "sit", "speed": 1.15 },

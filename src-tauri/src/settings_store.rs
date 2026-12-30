@@ -93,6 +93,7 @@ settings_columns!(
     pet_show_on_fullscreen,
     pet_outfit,
     pet_head,
+    pet_auto_move,
     search_provider,
     search_api_key,
     search_base_url,

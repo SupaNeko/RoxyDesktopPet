@@ -55,6 +55,9 @@ const peek = lookup(rules.transitions.peeking.clip);
 const peekBounds =
   tracks[folder(rules.transitions.peeking.clip) + 'heads.json']?.bounds ?? peek.rect;
 export const petStage = {
+  anchorX: half,
+  anchorY: base,
+  ratio,
   width: width * ratio,
   height: height * ratio,
   standingHeight: 198,
@@ -101,7 +104,7 @@ function checkClip(clip: Clip, speed: number) {
 export async function sinkSeated(
   ctx: CanvasRenderingContext2D,
   signal: AbortSignal,
-  reduced: MediaQueryList,
+  reduced: Pick<MediaQueryList, 'matches'>,
   publish: (pixels: ImageData) => void,
 ) {
   if (reduced.matches) return;
@@ -126,7 +129,7 @@ export function clipPlayer(
   { clip: name, speed }: Transition,
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
-  reduced: MediaQueryList,
+  reduced: Pick<MediaQueryList, 'matches'>,
   begin: (ctx: CanvasRenderingContext2D) => void | Promise<void>,
   publish: (pixels: ImageData) => void,
   head?: HeadPlayback,
@@ -149,6 +152,7 @@ export function clipPlayer(
   const usPerMs = 1000 * speed;
   let initialized = false;
   let playing = false;
+  let revision = 0;
   let last: { pixels: ImageData; i: number; file: string } | undefined;
   let lid: LidFrame = 0;
   const edge = track?.clipY === undefined ? undefined : base + track.clipY - clip.anchor.y;
@@ -212,9 +216,16 @@ export function clipPlayer(
     const { page } = clip.frames[shown.i].sprite;
     const spec = pageSpec(page);
     if (shown.file === spec.file) return present();
+    const requested = revision;
     const sheet = await decodePage(folder(name), spec, signal);
     try {
-      if (!playing && last === shown && !signal.aborted && spec.file === pageSpec(page).file)
+      if (
+        requested === revision &&
+        !playing &&
+        last === shown &&
+        !signal.aborted &&
+        spec.file === pageSpec(page).file
+      )
         display(sheet, spec.file, shown.i);
     } finally {
       sheet.close();
@@ -291,7 +302,12 @@ export function clipPlayer(
     lid = next;
     present();
   }
-  return { play, blink, refreshHead, dispose };
+  // 进入长时间的 Q 版待机时只保留普通探头末帧。换头途中返回的旧页不能抢回画布。
+  function park() {
+    revision++;
+    pages.releaseExcept();
+  }
+  return { play, blink, refreshHead, park, dispose };
 }
 
 // 坐稳后只保留末帧。眼睛始终在不透明的脸部，眨眼不会改变命中轮廓。
@@ -299,7 +315,7 @@ export async function playClip(...args: Parameters<typeof clipPlayer>) {
   const player = clipPlayer(...args);
   try {
     await player.play();
-    return Object.assign(player.blink, { refreshHead: player.refreshHead });
+    return Object.assign(player.blink, { refreshHead: player.refreshHead, park: player.park });
   } finally {
     player.dispose();
   }

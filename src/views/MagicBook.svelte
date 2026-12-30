@@ -5,11 +5,15 @@
   import type { ActionBookStatus } from '../lib/types';
 
   let {
+    button = $bindable(),
+    covered,
     scale,
     mousePassthrough,
     composerVisible,
     fail,
   }: {
+    button: HTMLButtonElement | undefined;
+    covered: boolean;
     scale: number;
     mousePassthrough: boolean;
     composerVisible: boolean;
@@ -69,14 +73,17 @@
 <svelte:window onkeydown={escape} />
 {#if status.available && !mousePassthrough}
   <button
+    bind:this={button}
     class="magic-book"
+    class:covered
     class:opened={open}
-    data-interactive
+    inert={covered}
+    data-interactive={covered ? undefined : ''}
     aria-label={open ? '合上魔法书' : '打开魔法书'}
     aria-expanded={open}
     aria-haspopup="dialog"
     title={open ? '合上魔法书' : '魔法书 · 快捷动作'}
-    style:left={'min(calc(50% + ' + Math.round(76 * scale + 7) + 'px), calc(100% - 62px))'}
+    style:left={'min(calc(50% + ' + Math.round(76 * scale + 33) + 'px), calc(100% - 62px))'}
     style:bottom={'var(--book-bottom, ' + offset + 'px)'}
     onclick={() => reveal(!open)}
   >
@@ -178,6 +185,10 @@
   .magic-book:focus-visible {
     outline-color: #efbb64;
     box-shadow: 0 0 0 3px #353b64;
+  }
+  .magic-book.covered {
+    visibility: hidden;
+    pointer-events: none;
   }
   .floating {
     pointer-events: none;

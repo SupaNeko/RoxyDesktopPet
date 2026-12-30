@@ -21,6 +21,7 @@ struct Reports {
 
 #[tauri::command]
 fn smoke_report(app: AppHandle, view: Webview, reports: State<'_, Reports>, status: String) {
+    eprintln!("隐藏窗口 {} 验收结果 {status}", view.label());
     let mut results = reports.results.lock().unwrap();
     results.insert(view.label().to_string(), status);
     if results.len() == reports.expected {
@@ -50,22 +51,33 @@ fn smoke_saw_progress(reports: State<'_, Reports>) {
     std::fs::write(reports.action_dir.join("progress.flag"), "ok").unwrap();
 }
 
-// 只在隐藏的验收窗口模拟松手，不移动用户的鼠标，也不把测试入口编进发布版。
+// 只在隐藏的验收窗口模拟交互，不移动用户的鼠标、不开启麦克风，也不把测试入口编进发布版。
 #[tauri::command]
 fn smoke_pet_motion(
     window: tauri::WebviewWindow,
+    hovered: Option<bool>,
     at_taskbar: Option<bool>,
     dragging: Option<bool>,
     tapped: Option<bool>,
     playing: Option<bool>,
+    speaking: Option<bool>,
     points: Option<Vec<[f64; 2]>>,
 ) -> Vec<bool> {
     assert_eq!(window.label(), "pet");
+    if let Some(value) = hovered {
+        window.emit("pet-hover-changed", value).unwrap();
+    }
     if dragging == Some(true) {
         window.emit_to("pet", "pet-dragged", ()).unwrap();
     }
     if tapped == Some(true) {
         window.emit_to("pet", "pet-tapped", ()).unwrap();
+    }
+    if let Some(speaking) = speaking {
+        let state = if speaking { "speaking" } else { "listening" };
+        window
+            .emit_to("pet", "voice-status", json!({ "state": state }))
+            .unwrap();
     }
     if let Some(playing) = playing {
         window
@@ -82,6 +94,47 @@ fn smoke_pet_motion(
             .unwrap();
     }
     crate::native_hit_test::smoke_hits(window.app_handle(), &points.unwrap_or_default())
+}
+
+// 按真实按钮的 CSS 坐标走物理像素命中和跨窗事件，不向系统注入输入。
+#[tauri::command]
+fn smoke_control_point(window: tauri::WebviewWindow, x: f64, y: f64) -> Result<bool, String> {
+    assert_eq!(window.label(), crate::pet_controls::PANEL);
+    assert!(!window.is_visible().unwrap());
+    let origin = window.outer_position().unwrap();
+    let dpi = window.scale_factor().unwrap();
+    let hit = crate::pet_controls::pointer(
+        window.app_handle(),
+        origin.x + (x * dpi).round() as i32,
+        origin.y + (y * dpi).round() as i32,
+    );
+    check_control_frame(&window)?;
+    Ok(hit)
+}
+
+// 在隐藏的真实 WebView2 上复现单击的激活和非客户区重绘，不操作系统光标或当前前台应用。
+fn check_control_frame(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as _;
+    unsafe {
+        let click = ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize;
+        if SendMessageW(hwnd, WM_MOUSEACTIVATE, hwnd as usize, click) != MA_NOACTIVATE as isize {
+            return Err("点击悬浮按钮会激活窗口或吞掉点击".into());
+        }
+        SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+        SendMessageW(hwnd, WM_NCPAINT, 1, 0);
+        SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if style & (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU) != 0
+            || style & WS_POPUP == 0
+            || ex & (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE) != 0
+            || ex & WS_EX_NOACTIVATE == 0
+        {
+            return Err(format!("悬浮按钮恢复了系统边框 {style:08x} / {ex:08x}"));
+        }
+    }
+    Ok(())
 }
 
 // 在有底部任务栏的显示器中优先选择最上面的一块，只动隔离的隐藏窗口。
@@ -182,6 +235,7 @@ fn report_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + 
         smoke_book_stage,
         smoke_book_position,
         smoke_pet_motion,
+        smoke_control_point,
         smoke_taskbar,
         smoke_saw_progress
     ]
@@ -276,6 +330,7 @@ if (-not [IO.File]::Exists('progress.flag')) { exit 7 }
                     | "smoke_book_stage"
                     | "smoke_book_position"
                     | "smoke_pet_motion"
+                    | "smoke_control_point"
                     | "smoke_taskbar"
                     | "smoke_saw_progress"
             ) {
@@ -297,6 +352,10 @@ if (-not [IO.File]::Exists('progress.flag')) { exit 7 }
                 let view = WebviewWindowBuilder::from_config(app, &window)?
                     .data_directory(cache.clone())
                     .build()?;
+                if window.label == crate::pet_controls::PANEL {
+                    crate::pet_controls_frame::install(&view)?;
+                    check_control_frame(&view)?;
+                }
                 // 固定测试桌宠的脚底和水平中心。系统随机摆放的隐藏窗口可能贴近屏幕上沿，
                 // 气泡收起时面板会从侧面切回上方，不能直接比较两次定位的横坐标。
                 if window.label == "pet" {
@@ -317,7 +376,7 @@ if (-not [IO.File]::Exists('progress.flag')) { exit 7 }
     let handle = app.handle().clone();
     let (stop, wait) = mpsc::channel();
     let watchdog = std::thread::spawn(move || {
-        if wait.recv_timeout(Duration::from_secs(125)).is_err() {
+        if wait.recv_timeout(Duration::from_secs(155)).is_err() {
             handle.exit(1);
         }
     });

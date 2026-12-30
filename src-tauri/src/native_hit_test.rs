@@ -61,10 +61,14 @@ impl HitTestLayout {
         Ok(())
     }
 
-    fn pointer(&mut self, x: f64, y: f64) -> (Option<bool>, Option<bool>) {
-        let hovered = !self.passthrough && self.pet.as_ref().is_some_and(|pet| pet.contains(x, y));
-        let ignored = self.passthrough
-            || (!hovered && !self.interactive.iter().any(|rect| rect.contains(x, y)));
+    fn pointer(&mut self, x: f64, y: f64, covered: bool) -> (Option<bool>, Option<bool>) {
+        // 只有角色露在最上面的像素能触发按钮、单击和拖动。书、输入框和独立按钮优先。
+        let control = self.interactive.iter().any(|rect| rect.contains(x, y));
+        let hovered = !self.passthrough
+            && !covered
+            && !control
+            && self.pet.as_ref().is_some_and(|pet| pet.contains(x, y));
+        let ignored = self.passthrough || covered || (!hovered && !control);
         let changes = (
             (self.cursor_ignored != ignored).then_some(ignored),
             (self.pet_hovered != hovered).then_some(hovered),
@@ -98,6 +102,15 @@ pub(crate) fn pet_feet(app: &AppHandle, require_hover: bool) -> Option<f64> {
         return None;
     }
     layout.feet()
+}
+
+// 鼠标落在角色、气泡、魔法书按钮上时都应能够稳稳点中它。
+pub(super) fn holding_pet(app: &AppHandle) -> bool {
+    let state = app.state::<PetHitTestState>();
+    state
+        .0
+        .read()
+        .map_or(true, |layout| !layout.passthrough && !layout.cursor_ignored)
 }
 
 #[cfg(all(test, windows, feature = "desktop-smoke"))]
@@ -281,6 +294,20 @@ pub fn update_layout(app: &AppHandle, request: LayoutRequest) -> Result<(), Stri
         }
     }
     crate::action_book::update_height(app, visible_height);
+    refresh_pointer(app);
+    Ok(())
+}
+
+pub(super) fn refresh_pointer(app: &AppHandle) {
+    // 验收窗口使用 smoke_control_point 注入坐标。真实鼠标即使落在隐藏窗口上也不能误停滑行。
+    #[cfg(all(test, windows, feature = "desktop-smoke"))]
+    if app
+        .get_webview_window("pet")
+        .is_some_and(|w| !w.is_visible().unwrap_or(false))
+    {
+        update_mouse_position(app, -1_000_000, -1_000_000);
+        return;
+    }
     // 光标不动时，帽子、法杖和身体也可能从光标下离开或经过。
     #[cfg(windows)]
     {
@@ -289,7 +316,6 @@ pub fn update_layout(app: &AppHandle, request: LayoutRequest) -> Result<(), Stri
             update_mouse_position(app, point.x, point.y);
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -324,8 +350,9 @@ pub fn update_mouse_position(app: &AppHandle, screen_x: i32, screen_y: i32) {
         return;
     }
 
+    let covered = crate::pet_controls::pointer(app, screen_x, screen_y);
     let (ignore, hover) = match app.state::<PetHitTestState>().0.write() {
-        Ok(mut layout) => layout.pointer(point.x as f64, point.y as f64),
+        Ok(mut layout) => layout.pointer(point.x as f64, point.y as f64, covered),
         Err(_) => return,
     };
     if let Some(value) = ignore {
@@ -406,14 +433,33 @@ mod tests {
             .unwrap();
         assert!(!state.accepts_pointer(19.0, 1.0));
         assert!(state.accepts_pointer(20.0, 1.0));
-        assert_eq!(state.pointer(20.0, 1.0), (None, Some(true)));
-        assert_eq!(state.pointer(20.0, 1.0), (None, None));
+        assert_eq!(state.pointer(20.0, 1.0, false), (None, Some(true)));
+        assert_eq!(state.pointer(20.0, 1.0, false), (None, None));
+        assert_eq!(state.pointer(20.0, 1.0, true), (Some(true), Some(false)));
+        assert_eq!(state.pointer(20.0, 1.0, false), (Some(false), Some(true)));
         state.passthrough = true;
         state.apply(layout(10.0, None), 2.0).unwrap();
         assert!(!state.accepts_pointer(20.0, 1.0));
         assert!(state.accepts_pointer(30.0, 1.0));
-        assert_eq!(state.pointer(30.0, 1.0), (Some(true), Some(false)));
+        assert_eq!(state.pointer(30.0, 1.0, false), (Some(true), Some(false)));
         assert!(!state.accepts_pointer(40.0, 1.0));
+    }
+
+    #[test]
+    fn only_exposed_pet_pixels_can_open_controls() {
+        let mut state = HitTestLayout::default();
+        let mut frame = layout(0., Some(vec![vec![AlphaRun { start: 0, end: 2 }]]));
+        frame.interactive.push(Rect {
+            x: 0.,
+            y: 0.,
+            width: 3.,
+            height: 10.,
+        });
+        state.apply(frame, 1.).unwrap();
+        assert_eq!(state.pointer(1., 1., false), (None, None));
+        assert_eq!(state.pointer(5., 1., false), (None, Some(true)));
+        assert_eq!(state.pointer(1., 1., false), (None, Some(false)));
+        assert!(!state.pet_hovered && !state.cursor_ignored);
     }
     #[test]
     fn taskbar_anchor_survives_a_clear_frame_and_ignores_the_fingers() {
@@ -464,7 +510,7 @@ mod tests {
             height: 4.0,
         });
         state.apply(standing.clone(), 2.0).unwrap();
-        assert_eq!(state.pointer(25.0, 3.0), (None, Some(true)));
+        assert_eq!(state.pointer(25.0, 3.0, false), (None, Some(true)));
         let mut sitting = standing.clone();
         let mask = sitting.pet.as_mut().unwrap();
         mask.image_height = 4;
@@ -476,11 +522,11 @@ mod tests {
         ]);
         state.apply(sitting, 2.0).unwrap();
         assert_eq!(state.feet(), Some(15.0));
-        assert_eq!(state.pointer(25.0, 3.0), (Some(true), Some(false)));
+        assert_eq!(state.pointer(25.0, 3.0, false), (Some(true), Some(false)));
         assert!(!state.accepts_pointer(25.0, 3.0));
         assert!(state.accepts_pointer(25.0, 12.0));
         assert!(state.accepts_pointer(5.0, 3.0));
         state.apply(standing, 2.0).unwrap();
-        assert_eq!(state.pointer(25.0, 3.0), (Some(false), Some(true)));
+        assert_eq!(state.pointer(25.0, 3.0, false), (Some(false), Some(true)));
     }
 }

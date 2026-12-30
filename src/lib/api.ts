@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import type { ControlPose, PetControlsRequest, PetControlsView } from './petControls';
 import type {
   ActionPathKind,
   ActionBookStatus,
@@ -159,6 +160,36 @@ export async function getMousePassthrough(): Promise<boolean> {
 
 export async function petAtTaskbar(): Promise<boolean> {
   return inTauri() ? invoke('pet_at_taskbar') : false;
+}
+
+export async function dockPetForPeek(): Promise<void> {
+  if (inTauri()) await invoke('dock_pet_for_peek');
+}
+
+export type GlideStep = 'moved' | 'edge' | 'paused' | 'detached';
+export async function glidePet(delta: number): Promise<GlideStep> {
+  return inTauri() ? invoke('glide_pet', { delta }) : 'paused';
+}
+
+export async function setPetControls(request: PetControlsRequest | null): Promise<void> {
+  if (inTauri()) await invoke('set_pet_controls', { request });
+}
+
+export async function getPetControls(): Promise<PetControlsView | null> {
+  if (inTauri()) return invoke('get_pet_controls');
+  return {
+    pose: 'standing', head: 'hat', canPeek: true, left: false,
+    rail: { x: 8, y: 57, width: 36, height: 78 },
+    menu: { x: 52, y: 22, width: 132, height: 154 },
+  };
+}
+
+export async function setPoseMenu(open: boolean): Promise<void> {
+  if (inTauri()) await invoke('set_pose_menu', { open });
+}
+
+export async function choosePetPose(pose: ControlPose): Promise<void> {
+  if (inTauri()) await invoke('choose_pet_pose', { pose });
 }
 
 export async function updatePetHitTestLayout(request: PetHitTestLayout): Promise<void> {

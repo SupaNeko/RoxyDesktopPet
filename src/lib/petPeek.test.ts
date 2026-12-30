@@ -6,10 +6,15 @@ import heads from '../assets/pet/peek/heads.json';
 import rules from '../assets/pet/posture.json';
 import { clipOrigin, petStage, sinkSeated } from './petClip';
 import { petSpeech, taskbarPeek } from './petPeek';
+import { glidePet } from './api';
+
+vi.mock('./petGlideArt', () => ({ loadGlideArt: async () => vi.fn() }));
+vi.mock('./api', () => ({ glidePet: vi.fn(async () => 'moved') }));
 
 const motion = { matches: false } as MediaQueryList;
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.clearAllMocks();
   vi.stubGlobal('window', globalThis);
   vi.stubGlobal('document', { hidden: false });
 });
@@ -118,6 +123,22 @@ function scene(reduced = false) {
     return sheet;
   });
   const ctx = {
+    canvas: { width: 484, height: 581 },
+    save() {},
+    restore() {},
+    rect() {},
+    clip() {},
+    beginPath() {},
+    arc() {},
+    fill() {},
+    stroke() {},
+    scale() {},
+    ellipse() {},
+    translate() {},
+    rotate() {},
+    moveTo() {},
+    quadraticCurveTo() {},
+    createRadialGradient: () => ({ addColorStop() {} }),
     clearRect() {},
     putImageData() {},
     getImageData: () => ({}),
@@ -127,6 +148,7 @@ function scene(reduced = false) {
   };
   const canvas = { getContext: () => ctx, dataset: {} } as unknown as HTMLCanvasElement;
   const leave = vi.fn();
+  const changed = vi.fn();
   const valid = vi.fn(async () => true);
   const player = taskbarPeek(
     rules.transitions.peeking,
@@ -137,8 +159,10 @@ function scene(reduced = false) {
     vi.fn(),
     valid,
     leave,
+    undefined,
+    changed,
   );
-  return { controller, player, drawn, pages, leave, valid, canvas };
+  return { controller, player, drawn, pages, leave, valid, canvas, changed };
 }
 
 describe('躲藏时的待机和说话', () => {
@@ -198,19 +222,21 @@ describe('躲藏时的待机和说话', () => {
     controller.abort();
   });
 
-  it('单击只探头不动嘴，再点一次刷新停留时间，眨眼或换头不重置计时', async () => {
+  it('连续短回复刷新抬头停留时间，眨眼或换头不重置计时', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const { player, controller, drawn, canvas } = scene();
     const ready = player.enter();
     await vi.advanceTimersByTimeAsync(2200);
     await ready;
-    player.tap();
+    player.speak(true);
+    player.speak(false);
     await vi.advanceTimersByTimeAsync(19000);
     expect(canvas.dataset.pose).toBe('watching');
     expect(drawn).toContain(4);
     expect(drawn).not.toContain(3);
     const raisedFrames = drawn.filter((page) => page === 2).length;
-    player.tap();
+    player.speak(true);
+    player.speak(false);
     await vi.advanceTimersByTimeAsync(11000);
     player.refresh();
     await player.refreshHead();
@@ -226,7 +252,8 @@ describe('躲藏时的待机和说话', () => {
     vi.spyOn(Math, 'random').mockReturnValue(1);
     const { player, controller, canvas } = scene(true);
     await player.enter();
-    player.tap();
+    player.speak(true);
+    player.speak(false);
     await vi.advanceTimersByTimeAsync(39000);
     expect(canvas.dataset.pose).toBe('watching');
     player.speak(true);
@@ -241,6 +268,124 @@ describe('躲藏时的待机和说话', () => {
     await vi.advanceTimersByTimeAsync(10);
     controller.abort();
     player.tap();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('单击经同一段特效往返，关闭自动移动仍能变身和切换，回话会恢复正常探头', async () => {
+    const { player, controller, canvas, changed, leave } = scene();
+    const ready = player.enter();
+    await vi.advanceTimersByTimeAsync(2200);
+    await ready;
+    player.setActivity(false, false);
+    player.tap();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(canvas.dataset.pose).toBe('transforming');
+    player.tap();
+    await vi.advanceTimersByTimeAsync(3800);
+    expect(canvas.dataset.pose).toBe('gliding');
+    expect(canvas.dataset.direction).toMatch(/^(left|right)$/);
+    expect(glidePet).not.toHaveBeenCalled();
+    player.tap();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(canvas.dataset.pose).toBe('transforming');
+    await vi.advanceTimersByTimeAsync(450);
+    expect(canvas.dataset.pose).toBe('peeking');
+    expect(canvas.dataset.direction).toBeUndefined();
+    player.selectForm(true);
+    await vi.advanceTimersByTimeAsync(650);
+    player.speak(true);
+    await vi.advanceTimersByTimeAsync(2200);
+    expect(canvas.dataset.pose).toBe('talking');
+    expect(changed.mock.calls.flat()).toEqual(['gliding', 'peeking', 'gliding', 'peeking']);
+    expect(leave).not.toHaveBeenCalled();
+    controller.abort();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('悬停推迟自动变身，停步后继续眨眼，显示器失效时即使原地待机也会退出', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const { player, controller, canvas, valid, leave } = scene();
+    const ready = player.enter();
+    player.setActivity(true, true);
+    await vi.advanceTimersByTimeAsync(181000);
+    await ready;
+    expect(canvas.dataset.pose).toBe('peeking');
+    player.setActivity(true, false);
+    await vi.advanceTimersByTimeAsync(89000);
+    expect(canvas.dataset.pose).toBe('peeking');
+    await vi.advanceTimersByTimeAsync(4300);
+    expect(canvas.dataset.pose).toBe('gliding');
+    expect(glidePet).toHaveBeenCalled();
+    player.setActivity(true, true);
+    vi.mocked(glidePet).mockClear();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(glidePet).not.toHaveBeenCalled();
+    valid.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(leave).toHaveBeenCalledOnce();
+    controller.abort();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('减少动态效果时手动切换静帧，不启动移动和自动变身', async () => {
+    const { player, controller, canvas } = scene(true);
+    await player.enter();
+    player.setActivity(true, false);
+    await vi.advanceTimersByTimeAsync(185000);
+    expect(canvas.dataset.pose).toBe('peeking');
+    player.tap();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(canvas.dataset.pose).toBe('gliding');
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(glidePet).not.toHaveBeenCalled();
+    player.selectForm(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(canvas.dataset.pose).toBe('peeking');
+    controller.abort();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('Q 版原地待机也会在时间到达后自动变回，换头不会让计时推迟', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const { player, controller, canvas, changed, leave } = scene();
+    const ready = player.enter();
+    await vi.advanceTimersByTimeAsync(2200);
+    await ready;
+    player.setActivity(false, false);
+    player.selectForm(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(canvas.dataset.pose).toBe('gliding');
+    const duration = rules.glide.minutes[0] * 60_000;
+    await vi.advanceTimersByTimeAsync(duration - 2000);
+    expect(canvas.dataset.pose).toBe('gliding');
+    await player.refreshHead();
+    await vi.advanceTimersByTimeAsync(2300);
+    expect(canvas.dataset.pose).toBe('peeking');
+    expect(changed.mock.calls.flat()).toEqual(['gliding', 'peeking']);
+    expect(glidePet).not.toHaveBeenCalled();
+    expect(leave).not.toHaveBeenCalled();
+    controller.abort();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([100, 300, 3000])('拖动中断第 %i 毫秒的特效或移动，后续不会抢回画布', async (time) => {
+    const { player, canvas, controller, leave, changed } = scene();
+    const ready = player.enter();
+    await vi.advanceTimersByTimeAsync(2200);
+    await ready;
+    player.setActivity(true, false);
+    player.tap();
+    await vi.advanceTimersByTimeAsync(time);
+    controller.abort();
+    canvas.dataset.pose = 'standing';
+    vi.mocked(glidePet).mockClear();
+    changed.mockClear();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(canvas.dataset.pose).toBe('standing');
+    expect(canvas.dataset.direction).toBeUndefined();
+    expect(glidePet).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    expect(leave).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
 

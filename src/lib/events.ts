@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { inTauri } from './api';
 import type { PetDrop } from './petPosture';
+import type { ControlPose, PetControlsView } from './petControls';
 import type { CapturedBinding, Message, Mood, PetHead, Todo, VoiceMode, VoiceStatus } from './types';
 
 interface AppEvents {
@@ -23,7 +24,14 @@ interface AppEvents {
   'agent-runs-changed': void;
   'pet-outfit-changed': string;
   'pet-head-changed': PetHead;
+  'pet-auto-move-changed': boolean;
   'pet-hover-changed': boolean;
+  'pet-controls-changed': PetControlsView | null;
+  'pet-controls-hover': boolean;
+  'pet-control-pointed': 'head' | 'motion' | 'menu' | null;
+  'pet-controls-cover-book': boolean;
+  'pet-controls-dismissed': void;
+  'pet-pose-requested': ControlPose;
   'pet-dragged': void;
   'pet-tapped': void;
   'pet-position-reset': void;

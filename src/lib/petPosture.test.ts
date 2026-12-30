@@ -16,13 +16,115 @@ afterEach(() => {
 describe('动作切换', () => {
   const duration = (pose: 'standing' | 'seated') => restTime(pose, () => 0);
   const renderPose = async (pose: RestPose, _clip: Transition | null, _signal: AbortSignal) => pose;
+  it('看书和施法共用空闲间隔，首次随机，连续待机优先换动作', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    const delay = rules.standingActionMinutes[0] * 60_000;
+    const draws = [0, 0, 0.8];
+    const action = (name: string) => ({
+      duration: 25_000,
+      async play() { order.push(name); },
+    });
+    const cycle = postureCycle(renderPose, () => draws.shift() ?? 0, undefined, [
+      action('spell'), { reading: true, play: action('reading').play },
+    ]);
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    expect(order).toEqual([]);
+    await vi.advanceTimersByTimeAsync(delay * 2 + 1);
+    expect(order).toEqual(['reading', 'spell', 'reading']);
+    cycle.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([0, 0.5, 1])('阅读按自己的分钟数到期，原定坐下时间只在读书期间暂停，随机位置 %s', async (fraction) => {
+    vi.useFakeTimers();
+    const render = vi.fn(renderPose);
+    const delay = rules.standingActionMinutes[0] * 60_000;
+    const remaining = 10_000;
+    const play = vi.fn((_signal: AbortSignal, finish: AbortSignal) =>
+      new Promise<void>((resolve) => finish.addEventListener('abort', () => setTimeout(resolve, 2200))),
+    );
+    const draws = [0, 0, 0, fraction];
+    const cycle = postureCycle(render, () => draws.shift() ?? 0, undefined, [{ reading: true, play }]);
+    cycle.setBusy(true);
+    await vi.advanceTimersByTimeAsync(duration('standing') - delay - remaining);
+    cycle.setBusy(false);
+    await vi.advanceTimersByTimeAsync(delay);
+    expect(play).toHaveBeenCalledOnce();
+    const [signal, finish] = play.mock.calls[0];
+    const [lo, hi] = rules.reading.minutes;
+    expect([lo, hi]).toEqual([20, 40]);
+    const readMs = (lo + (hi - lo) * fraction) * 60_000;
+    await vi.advanceTimersByTimeAsync(readMs - 1);
+    expect(finish.aborted).toBe(false);
+    expect(render).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finish.aborted).toBe(true);
+    expect(signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(2200 + remaining - 1);
+    expect(render).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(render.mock.calls.map(([pose]) => pose)).toEqual(['seated']);
+    cycle.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('被动通知不关书，单击与用户开口只发一次收书请求，交谈结束后再安排动作', async () => {
+    vi.useFakeTimers();
+    const close = vi.fn();
+    const play = vi.fn((_signal: AbortSignal, finish: AbortSignal) => new Promise<void>((resolve) => {
+      finish.addEventListener('abort', () => { close(); setTimeout(resolve, 2200); });
+    }));
+    const cast = vi.fn(async () => {});
+    const delay = rules.standingActionMinutes[0] * 60_000;
+    const cycle = postureCycle(renderPose, () => 0, undefined, [
+      { reading: true, play }, { duration: 8042, play: cast },
+    ]);
+    await vi.advanceTimersByTimeAsync(delay);
+    cycle.setBusy(true);
+    await vi.advanceTimersByTimeAsync(12000);
+    cycle.setBusy(false);
+    expect(close).not.toHaveBeenCalled();
+    cycle.finishReading();
+    cycle.setBusy(true);
+    cycle.finishReading();
+    expect(close).toHaveBeenCalledOnce();
+    expect(play.mock.calls[0][0].aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(2200 + delay);
+    expect(cast).not.toHaveBeenCalled();
+    cycle.setBusy(false);
+    await vi.advanceTimersByTimeAsync(delay);
+    expect(cast).toHaveBeenCalledOnce();
+    cycle.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['drag', 'quiet', 'dispose'])('阅读中 %s 立即归还画布，过期的收书计时器不会复活', async (reason) => {
+    vi.useFakeTimers();
+    const play = vi.fn((signal: AbortSignal, _finish: AbortSignal) =>
+      new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve())),
+    );
+    const cycle = postureCycle(renderPose, () => 0, undefined, [{ reading: true, play }]);
+    await vi.advanceTimersByTimeAsync(rules.standingActionMinutes[0] * 60_000);
+    const [signal, finish] = play.mock.calls[0];
+    cycle.setBusy(true);
+    if (reason === 'drag') cycle.drag();
+    else if (reason === 'quiet') cycle.setBusy(true, true);
+    else cycle.dispose();
+    expect(signal.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    cycle.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(finish.aborted).toBe(false);
+  });
+
   it('施法不延后坐下，动作播不完时不抢在坐下前开播', async () => {
     vi.useFakeTimers();
     const render = vi.fn(renderPose);
-    const delay = rules.spellMinutes[0] * 60_000;
+    const delay = rules.standingActionMinutes[0] * 60_000;
     const durationMs = 8042;
     const play = vi.fn(() => new Promise<void>((resolve) => setTimeout(resolve, durationMs)));
-    const cycle = postureCycle(render, () => 0, undefined, { duration: durationMs, play });
+    const cycle = postureCycle(render, () => 0, undefined, [{ duration: durationMs, play }]);
     await vi.advanceTimersByTimeAsync(delay - 1);
     expect(play).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -41,11 +143,11 @@ describe('动作切换', () => {
   it('交互挂起空闲动作，拖动立即中断，迟到的结束回调不会在坐下后启动新动作', async () => {
     vi.useFakeTimers();
     const render = vi.fn(renderPose);
-    const delay = rules.spellMinutes[0] * 60_000;
+    const delay = rules.standingActionMinutes[0] * 60_000;
     const play = vi.fn((signal: AbortSignal) =>
       new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve())),
     );
-    const cycle = postureCycle(render, () => 0, undefined, { duration: 8042, play });
+    const cycle = postureCycle(render, () => 0, undefined, [{ duration: 8042, play }]);
     cycle.setBusy(true);
     await vi.advanceTimersByTimeAsync(delay);
     expect(play).not.toHaveBeenCalled();
@@ -71,9 +173,9 @@ describe('动作切换', () => {
     vi.useFakeTimers();
     const render = vi.fn(renderPose);
     const play = vi.fn(async () => {});
-    const cycle = postureCycle(render, () => 0, undefined, { duration: 8042, play });
+    const cycle = postureCycle(render, () => 0, undefined, [{ duration: 8042, play }]);
     cycle.setBusy(true);
-    const remaining = rules.spellMinutes[0] * 60_000 + 8000;
+    const remaining = rules.standingActionMinutes[0] * 60_000 + 8000;
     await vi.advanceTimersByTimeAsync(duration('standing') - remaining);
     cycle.setBusy(false);
     await vi.advanceTimersByTimeAsync(remaining);

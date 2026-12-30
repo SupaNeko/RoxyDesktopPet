@@ -42,6 +42,7 @@ export function createSettings(): AppSettings {
     pet_show_on_fullscreen: true,
     pet_outfit: 'default',
     pet_head: 'hat',
+    pet_auto_move: true,
     search_provider: '',
     search_api_key: '',
     search_base_url: '',

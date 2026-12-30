@@ -5,15 +5,13 @@
     getNowPlaying,
     getTaskbarApps,
     getMood,
-    setPetHead,
   } from '../../lib/api';
   import { subscriptionScope, latestRead } from '../../lib/events';
   import { formatDue, errorText } from '../../lib/format';
   import { displaySetting, displayValue } from '../../lib/settings';
   import { petImage } from '../../lib/petLayout';
   import { attachHead, barePortrait, loadHeads, standingHead } from '../../lib/petHead';
-  import type { AppSettings, Mood, PetHead } from '../../lib/types';
-  import HeadPicker from '../HeadPicker.svelte';
+  import type { AppSettings, Mood } from '../../lib/types';
 
   let {
     settings = $bindable(),
@@ -29,19 +27,7 @@
   let petImageSize = $state(displaySetting('petImageSize'));
   let mood = $state<Mood | null>(null);
   let moodError = $state('');
-  let changingHead = $state(false);
   let portrait: HTMLCanvasElement;
-  async function chooseHead(value: PetHead) {
-    if (changingHead) return;
-    changingHead = true;
-    try {
-      settings.pet_head = await setPetHead(value);
-    } catch (e) {
-      error = errorText(e);
-    } finally {
-      changingHead = false;
-    }
-  }
   $effect(() => {
     const image = new Image();
     image.src = petImage(settings.pet_outfit, mood?.emotion ?? 'calm');
@@ -144,11 +130,7 @@
         </p>{/if}
     </div>
   </div>
-  <p class="head-label">桌宠头型（即时生效）</p>
-  <HeadPicker current={settings.pet_head} select={chooseHead} disabled={changingHead} />
-  {#if settings.pet_head === 'cat'}
-    <p class="note">双耳会一起轻摆。单击洛琪希时向外张，开始回复时向内收。</p>
-  {/if}
+  <p class="note">鼠标移到洛琪希身上，在她身旁切换头饰和动作。</p>
   <label>如何称呼你<input bind:value={settings.user_name} /></label>
   <label
     >角色图片大小（即时生效） <span class="range-value">{petImageSize}%</span><input
@@ -170,6 +152,19 @@
     /></label
   >
   <p class="note">回复显示超过该时间后自动隐藏，默认 30 秒。气泡右上角也可以手动关闭。</p>
+  <button
+    class="option"
+    class:on={settings.pet_auto_move}
+    aria-pressed={settings.pet_auto_move}
+    onclick={() => (settings.pet_auto_move = !settings.pet_auto_move)}
+  >
+    <span>
+      <strong>Q 版自动移动</strong>
+      <small>{settings.pet_auto_move
+        ? '变成 Q 版后沿任务栏慢慢滑动，鼠标靠近时停下'
+        : '变成 Q 版后留在原地，仍会眨眼和轻摆头发'}</small>
+    </span>
+  </button>
   <button
     class="option"
     class:on={settings.pet_show_on_fullscreen}
@@ -387,11 +382,6 @@
     width: 68px;
     height: 76px;
     flex-shrink: 0;
-  }
-  .head-label {
-    margin: 0 0 6px;
-    color: #51463c;
-    font-size: 13px;
   }
   .system-preview {
     white-space: pre-wrap;

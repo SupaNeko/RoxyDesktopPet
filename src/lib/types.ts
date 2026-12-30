@@ -40,6 +40,7 @@ export interface AppSettings {
   pet_show_on_fullscreen: boolean;
   pet_outfit: string;
   pet_head: PetHead;
+  pet_auto_move: boolean;
   search_provider: '' | 'bocha' | 'tavily';
   search_api_key: string;
   search_base_url: string;

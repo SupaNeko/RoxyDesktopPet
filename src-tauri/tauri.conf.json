@@ -42,6 +42,24 @@
         "visible": false
       },
       {
+        "label": "pet-controls",
+        "title": "洛琪希 · 头饰和动作",
+        "url": "index.html?view=pet-controls",
+        "width": 236,
+        "height": 192,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "focus": false,
+        "focusable": false,
+        "visible": false
+      },
+      {
         "label": "action-book",
         "title": "洛琪希 · 快捷动作",
         "url": "index.html?view=action-book",

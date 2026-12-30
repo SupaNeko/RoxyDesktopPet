@@ -21,6 +21,8 @@
         return import('./views/ActionBook.svelte');
       case 'pet-menu':
         return import('./views/Menu.svelte');
+      case 'pet-controls':
+        return import('./views/PetControls.svelte');
       default:
         return null;
     }

@@ -3,11 +3,12 @@ import { earTimeline, type earAngles, type EarDirection } from './earMotion';
 import { ART_HEIGHT, ART_WIDTH, HEAD_LIFT, breathPose } from './petMotion';
 import type { PetHead } from './types';
 
-export const headLabels = { hat: '帽子', bare: '无帽', cat: '猫耳' } satisfies Record<
+export const headLabels = { hat: '帽子', cat: '猫耳', bare: '无帽' } satisfies Record<
   PetHead,
   string
 >;
-export const headChoices = Object.keys(headLabels) as PetHead[];
+const heads = Object.keys(headLabels) as PetHead[];
+export const nextHead = (current: PetHead) => heads[(heads.indexOf(current) + 1) % heads.length];
 
 // 双眼中点、相对原立绘的倍率和转角。换图集、换动作时只改变这个坐标系。
 export type HeadPosition = readonly [x: number, y: number, scale: number, angle: number];
@@ -106,6 +107,8 @@ export function attachHead(
 
 export interface HeadPlayback {
   readonly style: PetHead;
+  clear?: () => void;
+  sampleEars?: () => Angles;
   // 只有播放两套旧底片的动作需要提前读取另一页。
   prepare?: (next: PetHead) => Promise<void>;
   present(pixels: ImageData, position: HeadPosition | null, clipY?: number, addHat?: boolean): void;
@@ -172,6 +175,7 @@ export function headLayer(
       paint(false);
     },
     twitch,
+    sampleEars: () => quiet() ? still : clock.sample(performance.now()),
     clear,
     dispose() {
       ++version;

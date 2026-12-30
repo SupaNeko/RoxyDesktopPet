@@ -49,7 +49,24 @@ node scripts/frames/runtime.mjs artifacts/new-cloud artifacts/new-cloud-playback
 node --test scripts/motion/scenes/raincloud.test.mjs
 ```
 
-更新云层时核对 `src/assets/pet/spell/cloud` 中的图集、锚点和分段。人物与云的相对位置、遮挡区域和时间标定集中在 [scene.json](../../src/assets/pet/spell/scene.json)。
+更新云层时核对 `src/assets/pet/spell/cloud` 中的图集、锚点和分段。人物脚底和画幅取自 [standing-stage.json](../../src/assets/pet/standing-stage.json)，云层位置、遮挡区域和时间标定见 [scene.json](../../src/assets/pet/spell/scene.json)。
+
+## 从单条原片切出看书循环
+
+以 640 × 640 的无帽站姿绿幕原片为例，使用 `--merge none --atlas-edge 2048` 并按下节导出无帽底片。保留一套完整的图集和头部定位，在 [reading/scene.json](../../src/assets/pet/reading/scene.json) 标记循环区间，不复制中间段的 WebP。
+
+1. 从拿书和收书之间挑出双手托稳书的两格。检查视线、书脊位置、手指、鞋底和辫梢。按从零开始的帧号，将 `loop` 设为起始帧和末帧的下一帧。现有素材从第 187 帧回到第 82 帧，收书从第 188 帧开始。
+2. 用 `pauseAfter` 标出每页摊稳的时刻，用 `scan` 标出一组可复用的扫视和眨眼，首尾都要睁眼、托书。`rests` 是接入收书动作的安全区间，避开翻页、闭眼和抬头。区间均左闭右开。`takeStaffAway` 标记开始收杖的时刻，此前可以直接停止。`lookUp` 是收书时抬眼的帧号，按累计播放时间触发猫耳快摆。
+3. 低头时锁定头饰定位，避免按瞳孔的扫读移动位置。用 `foreground` 限定法杖与帽檐相交的原片帧和路径。核对三种头型、翻页、扫读、回环和不同阶段触发的收书，最后用 `pnpm test` 检查时间线、取消和图集释放顺序。
+
+## 从单条坐姿原片切出小憩、点醒和伸展
+
+坐姿原片以坐下动画最后一帧的无帽版作首尾。制作时向右移 28 像素、向上移 20 像素，给抬手和帽尖留白。原片画幅为 560 × 560，播放清单的脚底锚点相应从 `(280, 544)` 变为 `(308, 524)`。新动作位于 [siesta/actor](../../src/assets/pet/siesta/actor)，不会改变其他动作的画布边界。
+
+1. 用 `--merge none --key green --atlas-edge 2048` 提取原片，保留 24 fps 的时间戳和从零开始的帧号。只给核实为长停格的连续帧复用同一图块和头部坐标，快速动作保留原始变化。按无帽底片导出前，检查闭眼时的刘海、鬓角和发顶定位，避免按闭合的眼睑估算帽子的缩放。
+2. 在 [siesta/scene.json](../../src/assets/pet/siesta/scene.json) 标记左闭右开的原片区间。`sleep` 取第 77～124 帧的闭眼姿势，按站姿呼吸曲线每 4 秒循环一次。`startle` 从第 136 帧开始，回到抱膝就结束。`stretch` 从第 192 帧的抱膝姿势播到片尾。自然醒按入睡姿势反向抬头。把闭眼和惊醒的第一帧放在同一页，避免点击时等解码。
+3. `hat.png` 上半张是帽冠与前檐，下半张是后檐。以坐下末帧的双眼坐标为基准，沿头部轨迹平移和旋转。第 213～248 帧用 `foreground` 标出画面左侧手臂和前檐的相交处。检查抬手和收手两程，手指及袖口不能被帽檐切断。
+4. 用 `pnpm test` 验证分段、唤醒、头部定位和图块边界。用桌面验收核对三种头型、点醒与悬浮菜单，确认动作中透明区域仍穿透。
 
 ## 让新动作支持三种头型
 

@@ -83,6 +83,9 @@ pub struct AppSettings {
     pub pet_outfit: String,
     #[serde(default)]
     pub pet_head: PetHead,
+    /// 只控制 Q 版沿任务栏的自主移动，原地的表情与变身不受影响。
+    #[serde(default = "auto_move_default")]
+    pub pet_auto_move: bool,
     /// 联网搜索服务商："" 关闭 | "bocha" | "tavily"
     pub search_provider: String,
     #[serde(serialize_with = "hide_secret")]
@@ -111,6 +114,10 @@ pub struct AppSettings {
     pub study_continuous_enabled: bool,
     /// 答题气泡显示时间（秒）：超时气泡消失后该题视为放弃（默认 60）。
     pub study_quiz_ttl_seconds: i64,
+}
+
+fn auto_move_default() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -155,6 +162,7 @@ impl Default for AppSettings {
             pet_show_on_fullscreen: true,
             pet_outfit: "default".into(),
             pet_head: PetHead::Hat,
+            pet_auto_move: auto_move_default(),
             search_provider: String::new(),
             search_api_key: String::new(),
             search_base_url: String::new(),
@@ -344,6 +352,7 @@ fn normalized(
         },
         // 两个入口都用专用命令即时保存，过期的设置表单不能撤销刚刚在菜单中的选择。
         pet_head: existing.pet_head,
+        pet_auto_move: request.pet_auto_move,
         search_provider: search_provider.into(),
         search_api_key,
         search_base_url: search_base_url.into(),
@@ -458,6 +467,11 @@ pub async fn save_settings(
     let _ = app.emit("study-enabled-changed", settings.study_enabled);
     let _ = app.emit("study-quiz-ttl-changed", settings.study_quiz_ttl_seconds);
     let _ = app.emit("pet-outfit-changed", &settings.pet_outfit);
+    if previous.pet_auto_move != settings.pet_auto_move {
+        app.state::<crate::pet_interaction::PetInteractionState>()
+            .set_auto_move(settings.pet_auto_move);
+        let _ = app.emit_to("pet", "pet-auto-move-changed", settings.pet_auto_move);
+    }
     crate::tool_hook::reconcile_server(&app).await;
     Ok(settings.for_ui(&model, &asr_env))
 }
@@ -526,6 +540,28 @@ pub async fn set_pet_head(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_move_migrates_and_keeps_the_saved_choice_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("move.db");
+        let conn = db::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE app_settings DROP COLUMN pet_auto_move;")
+            .unwrap();
+        drop(conn);
+        let mut conn = db::open(&path).unwrap();
+        let mut form = db::get_settings(&conn).unwrap();
+        assert!(form.pet_auto_move);
+        form.pet_auto_move = false;
+        let result = persist(&mut conn, form, &model(), |_| Ok(())).unwrap();
+        assert!(!result.pet_auto_move);
+        drop(conn);
+        assert!(
+            !db::get_settings(&db::open(&path).unwrap())
+                .unwrap()
+                .pet_auto_move
+        );
+    }
 
     #[test]
     fn head_selection_survives_upgrade_and_an_outdated_settings_form() {

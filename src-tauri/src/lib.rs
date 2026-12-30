@@ -41,6 +41,9 @@ mod mood;
 mod native_hit_test;
 mod observer;
 mod persona;
+mod pet_controls;
+#[cfg(windows)]
+mod pet_controls_frame;
 mod pet_interaction;
 mod reminder_store;
 mod reply;
@@ -266,6 +269,7 @@ fn app_builder(
     asr_env: AsrEnvConfig,
     data_root: &std::path::Path,
 ) -> tauri::Builder<tauri::Wry> {
+    let auto_move = db::get_settings(&db).is_ok_and(|settings| settings.pet_auto_move);
     tauri::Builder::default()
         // 窗口在 setup 完成前就可能调用命令，因此必须提前注册所需状态。
         .manage(db::DbState(Mutex::new(db)))
@@ -276,7 +280,8 @@ fn app_builder(
         .manage(gpt_sovits::GptSoVitsState::default())
         .manage(audio::VoiceState::default())
         .manage(global_input::GlobalInputState::default())
-        .manage(pet_interaction::PetInteractionState::default())
+        .manage(pet_interaction::PetInteractionState::new(auto_move))
+        .manage(pet_controls::PetControls::default())
         .manage(native_hit_test::PetHitTestState::default())
         .manage(ConversationState::default())
         .manage(agent::AgentState::default())
@@ -355,6 +360,12 @@ fn command_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send +
         pet_interaction::set_mouse_passthrough,
         pet_interaction::get_mouse_passthrough,
         pet_interaction::pet_at_taskbar,
+        pet_interaction::dock_pet_for_peek,
+        pet_interaction::glide_pet,
+        pet_controls::set_pet_controls,
+        pet_controls::get_pet_controls,
+        pet_controls::set_pose_menu,
+        pet_controls::choose_pet_pose,
         native_hit_test::update_pet_hit_test_layout
     ]
 }
@@ -443,6 +454,20 @@ pub fn run() {
                 });
             }
 
+            if let Some(panel) = app.get_webview_window(pet_controls::PANEL) {
+                #[cfg(windows)]
+                if let Err(error) = pet_controls_frame::install(&panel) {
+                    log_warn!("初始化桌宠悬浮按钮失败：{error}");
+                }
+                let handle = app.handle().clone();
+                panel.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        pet_controls::dismiss(&handle);
+                    }
+                });
+            }
+
             if let Some(pet_window) = app.get_webview_window("pet") {
                 if let Some(position) = load_pet_window_position(&pet_window) {
                     expect_programmatic_pet_move(position);
@@ -452,6 +477,7 @@ pub fn run() {
                 pet_window.on_window_event(move |event| {
                     if let WindowEvent::Moved(position) = event {
                         if !consume_programmatic_pet_move(*position) {
+                            pet_controls::dismiss(position_window.app_handle());
                             pet_interaction::moved(&position_window, *position);
                             save_pet_window_position(&position_window, *position);
                         }
@@ -528,6 +554,7 @@ pub fn run() {
                         if let Some(w) = app.get_webview_window("pet") {
                             if w.is_visible().unwrap_or(false) {
                                 action_book::close(app);
+                                pet_controls::dismiss(app);
                                 let _ = w.hide();
                             } else {
                                 let _ = w.show();

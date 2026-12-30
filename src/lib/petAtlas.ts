@@ -4,6 +4,19 @@ export interface AtlasPage {
   height: number;
 }
 
+export interface Film {
+  pages: AtlasPage[];
+  rect: { x: number; y: number; width: number; height: number };
+  frames: { sprite: { x: number; y: number; page: number } }[];
+}
+
+// 图集只存有效矩形。恢复到原片坐标再叠头饰和前景，避免每一帧按外轮廓居中。
+export function sprite(ctx: CanvasRenderingContext2D, sheet: ImageBitmap, clip: Film, index: number) {
+  const { x, y } = clip.frames[index].sprite;
+  const rect = clip.rect;
+  ctx.drawImage(sheet, x, y, rect.width, rect.height, rect.x, rect.y, rect.width, rect.height);
+}
+
 const atlases = import.meta.glob<string>('../assets/pet/**/*.webp', {
   eager: true,
   query: '?url',
@@ -34,9 +47,9 @@ export function clipPages(dir: string, signal: AbortSignal) {
     }
     return task;
   }
-  function releaseExcept(keep?: string) {
+  function releaseExcept(...keep: string[]) {
     for (const [page, task] of pages) {
-      if (page === keep) continue;
+      if (keep.includes(page)) continue;
       pages.delete(page);
       void task.then((result) => {
         if (!('error' in result)) result.close();

@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS app_settings (
     voice_vram_guard INTEGER NOT NULL DEFAULT 1,
     voice_pause_fullscreen INTEGER NOT NULL DEFAULT 0,
     voice_idle_minutes INTEGER NOT NULL DEFAULT 0,
-    pet_head TEXT NOT NULL DEFAULT 'hat' CHECK (pet_head IN ('hat','bare','cat'))
+    pet_head TEXT NOT NULL DEFAULT 'hat' CHECK (pet_head IN ('hat','bare','cat')),
+    pet_auto_move INTEGER NOT NULL DEFAULT 1 CHECK (pet_auto_move IN (0,1))
 );
 
 CREATE TABLE IF NOT EXISTS messages (

@@ -13,9 +13,21 @@ use tauri::{
 #[derive(Default)]
 pub struct PetInteractionState {
     passthrough: AtomicBool,
+    auto_move: AtomicBool,
     drag: Mutex<DragState>,
 }
 impl PetInteractionState {
+    pub fn new(auto_move: bool) -> Self {
+        Self {
+            auto_move: AtomicBool::new(auto_move),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_auto_move(&self, enabled: bool) {
+        self.auto_move.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn enabled(&self) -> bool {
         self.passthrough.load(Ordering::Relaxed)
     }
@@ -120,10 +132,35 @@ fn supports_peek(feet: i32, bottom: i32, work_bottom: i32, scale: f64) -> bool {
         && f64::from(bottom - work_bottom) >= taskbar_rules().min_depth_px * scale
 }
 
+// 锁定脚底所在屏幕的工作区。只许向内走一小步，不能从屏幕边缘跳回窗口宽度以内。
+#[derive(Clone, Copy)]
+struct GlideLane {
+    left: i32,
+    right: i32,
+}
+
+impl GlideLane {
+    fn step(self, x: i32, delta: i32) -> Option<i32> {
+        if self.left >= self.right || delta == 0 || delta.unsigned_abs() > 3 {
+            return None;
+        }
+        let next = x.saturating_add(delta);
+        if delta < 0 {
+            (x > self.left).then_some(next.max(self.left))
+        } else {
+            (x < self.right).then_some(next.min(self.right))
+        }
+    }
+}
+
 fn placement(
     window: &tauri::WebviewWindow,
     feet_y: f64,
-) -> Option<(tauri::PhysicalPosition<i32>, PetPlacement, bool)> {
+) -> Option<(
+    tauri::PhysicalPosition<i32>,
+    PetPlacement,
+    Option<GlideLane>,
+)> {
     let pos = window.outer_position().ok()?;
     let size = window.outer_size().ok()?;
     let center = pos.x + size.width as i32 / 2;
@@ -153,7 +190,10 @@ fn placement(
             bottom: window_bottom,
             snap,
         },
-        safe,
+        safe.then_some(GlideLane {
+            left: work.position.x,
+            right: work.position.x + work.size.width as i32 - size.width as i32,
+        }),
     ))
 }
 
@@ -162,7 +202,108 @@ pub fn pet_at_taskbar(window: tauri::WebviewWindow) -> bool {
     window.label() == "pet"
         && crate::native_hit_test::pet_feet(window.app_handle(), false)
             .and_then(|feet| placement(&window, feet))
-            .is_some_and(|(_, _, safe)| safe)
+            .is_some_and(|(_, _, lane)| lane.is_some())
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum GlideStep {
+    Moved,
+    Edge,
+    Paused,
+    Detached,
+}
+
+// 前端负责节奏，原生端只接收至多三个物理像素的水平步幅，逐步重查实际锚点。
+#[tauri::command]
+pub(super) fn glide_pet(window: tauri::WebviewWindow, delta: i32) -> Result<GlideStep, String> {
+    if window.label() != "pet" {
+        return Err("当前窗口无权移动桌宠".into());
+    }
+    if delta == 0 || delta.unsigned_abs() > 3 {
+        return Err("任务栏滑行步幅无效".into());
+    }
+    let app = window.app_handle();
+    let state = app.state::<PetInteractionState>();
+    if !state.auto_move.load(Ordering::Relaxed)
+        || state
+            .drag
+            .lock()
+            .map_err(|_| "拖动状态不可用")?
+            .start
+            .is_some()
+        || crate::native_hit_test::holding_pet(app)
+        || crate::pet_controls::is_open(app)
+        || app.state::<crate::action_book::ActionBook>().is_open()
+        || app
+            .get_webview_window("pet-menu")
+            .is_some_and(|w| w.is_visible().unwrap_or(false))
+        || (!cfg!(all(test, feature = "desktop-smoke")) && !window.is_visible().unwrap_or(false))
+    {
+        return Ok(GlideStep::Paused);
+    }
+    let Some((mut pos, _, Some(lane))) =
+        crate::native_hit_test::pet_feet(app, false).and_then(|feet| placement(&window, feet))
+    else {
+        return Ok(GlideStep::Detached);
+    };
+    let Some(x) = lane.step(pos.x, delta) else {
+        return Ok(GlideStep::Edge);
+    };
+    pos.x = x;
+    // 滑行不写入上次手动摆放的位置，也不触发拖动、重置或重新吸附。
+    crate::expect_programmatic_pet_move(pos);
+    window.set_position(pos).map_err(|e| e.to_string())?;
+    crate::native_hit_test::refresh_pointer(app);
+    Ok(GlideStep::Moved)
+}
+
+// 手选躲藏才会主动贴栏。窗口底边也必须落在同一块屏幕里，不能只检查指尖。
+pub(super) fn can_dock(bottom: i32, work_bottom: i32, inset: i32, scale: f64) -> bool {
+    inset >= 0
+        && work_bottom + inset <= bottom
+        && supports_peek(work_bottom, bottom, work_bottom, scale)
+}
+
+#[tauri::command]
+pub fn dock_pet_for_peek(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "pet" {
+        return Err("当前窗口无权移动桌宠".into());
+    }
+    let app = window.app_handle();
+    let state = app.state::<PetInteractionState>();
+    if state.enabled()
+        || state
+            .drag
+            .lock()
+            .map_err(|_| "拖动状态不可用")?
+            .start
+            .is_some()
+    {
+        return Err("请先松开桌宠并关闭鼠标穿透".into());
+    }
+    let feet = crate::native_hit_test::pet_feet(app, false).ok_or("还没有取得桌宠的位置")?;
+    let (mut position, place, lane) = placement(&window, feet).ok_or("找不到桌宠所在显示器")?;
+    if lane.is_some() {
+        return Ok(());
+    }
+    let foot = position.y + feet.round() as i32;
+    let monitor = window
+        .monitor_from_point(f64::from(place.center), f64::from(foot - 1))
+        .ok()
+        .flatten()
+        .ok_or("找不到桌宠所在显示器")?;
+    let work = monitor.work_area();
+    let edge = work.position.y + work.size.height as i32;
+    let bottom = monitor.position().y + monitor.size().height as i32;
+    let scale = monitor
+        .scale_factor()
+        .max(window.scale_factor().map_err(|e| e.to_string())?);
+    if !can_dock(bottom, edge, place.bottom - foot, scale) {
+        return Err("当前屏幕底部没有可用的任务栏，请先移动到有底部任务栏的屏幕".into());
+    }
+    position.y += edge - foot;
+    window.set_position(position).map_err(|e| e.to_string())
 }
 
 pub(crate) fn press(app: &AppHandle) -> Option<PetGrab> {
@@ -242,6 +383,7 @@ pub fn set(app: &AppHandle, enabled: bool) -> Result<(), String> {
     crate::native_hit_test::set_passthrough(app, enabled);
     if enabled {
         crate::action_book::close(app);
+        crate::pet_controls::dismiss(app);
         // 穿透开启时桌宠窗口收不到右键，需要全局鼠标钩子来弹菜单
         crate::global_input::ensure_hooks();
     }
@@ -337,6 +479,10 @@ mod tests {
 
     #[test]
     fn stacked_screens_do_not_share_a_bottom_edge() {
+        assert!(can_dock(0, -48, 24, 1.5));
+        assert!(!can_dock(0, -12, 16, 1.0));
+        assert!(!can_dock(1080, 1080, 16, 1.0));
+        assert!(can_dock(2160, 2112, 32, 2.0));
         // 上屏从 -1440 到 0，底部任务栏 72 个物理像素；下屏从 0 到 1080。
         assert!(supports_peek(-72, 0, -72, 1.5));
         assert!(!supports_peek(-72, 1080, 1040, 1.0));
@@ -347,5 +493,31 @@ mod tests {
         assert!(!supports_peek(1040, 1040, 1040, 1.0));
         assert!(!supports_peek(1070, 1080, 1070, 2.0));
         assert!(supports_peek(2112, 2160, 2112, 2.0));
+    }
+
+    #[test]
+    fn glide_is_horizontal_bounded_and_never_teleports_an_offscreen_pet() {
+        let lane = GlideLane {
+            left: -1920,
+            right: -480,
+        };
+        assert_eq!(lane.step(-670, -1), Some(-671));
+        assert_eq!(lane.step(-1919, -3), Some(-1920));
+        assert_eq!(lane.step(-1920, -1), None);
+        assert_eq!(lane.step(-482, 3), Some(-480));
+        assert_eq!(lane.step(-480, 1), None);
+        assert_eq!(lane.step(-360, 1), None);
+        assert_eq!(lane.step(-360, -1), Some(-361));
+        assert_eq!(lane.step(-700, i32::MIN), None);
+        assert_eq!(lane.step(-700, 4), None);
+        assert_eq!(lane.step(-700, 0), None);
+        assert_eq!(
+            GlideLane {
+                left: 100,
+                right: 80
+            }
+            .step(100, 1),
+            None
+        );
     }
 }

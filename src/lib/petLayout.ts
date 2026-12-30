@@ -57,11 +57,23 @@ export function alphaRuns({
   });
 }
 
-export function containImage(box: PetHitTestRect, width: number, height: number): PetHitTestRect {
+export function containImage(
+  box: PetHitTestRect,
+  width: number,
+  height: number,
+  top = 0,
+  rows = height,
+): PetHitTestRect {
   const ratio = Math.min(box.width / width, box.height / height);
   const w = width * ratio,
     h = height * ratio;
-  return { x: box.x + (box.width - w) / 2, y: box.y + (box.height - h) / 2, width: w, height: h };
+  // 先按完整画布等比居中，再换算局部命中区。不能把裁出的行重新居中或拉满画布。
+  return {
+    x: box.x + (box.width - w) / 2,
+    y: box.y + (box.height - h) / 2 + top * ratio,
+    width: w,
+    height: rows * ratio,
+  };
 }
 
 function readMask(img: HTMLImageElement) {
@@ -74,12 +86,17 @@ function readMask(img: HTMLImageElement) {
   return {
     imageWidth,
     imageHeight,
+    top: 0,
     rows: alphaRuns(context.getImageData(0, 0, imageWidth, imageHeight)),
   };
 }
 
 // 静态图按资源缓存，呼吸帧按像素对象弱引用缓存。动作结束后不持有整套过渡帧。
-export function observePetLayout(root: HTMLElement, img: HTMLImageElement, canvas: HTMLCanvasElement) {
+export function observePetLayout(
+  root: HTMLElement,
+  img: HTMLImageElement,
+  canvas: HTMLCanvasElement,
+) {
   if (!inTauri()) return { publish: () => {}, dispose: () => {} };
   const cache = new Map<string, ReturnType<typeof readMask>>();
   const motions = new WeakMap<ImageData, ReturnType<typeof readMask>>();
@@ -112,7 +129,15 @@ export function observePetLayout(root: HTMLElement, img: HTMLImageElement, canva
       width: bounds.width,
       height: bounds.height,
     };
-    const rect = mask ? containImage(box, mask.imageWidth, mask.imageHeight) : box;
+    const rect = mask
+      ? containImage(
+          box,
+          mask.imageWidth,
+          visible ? canvas.height : mask.imageHeight,
+          mask.top,
+          mask.imageHeight,
+        )
+      : box;
     const interactive = Array.from(
       root.querySelectorAll<HTMLElement>('[data-interactive]'),
       (el) => {
@@ -162,11 +187,11 @@ export function observePetLayout(root: HTMLElement, img: HTMLImageElement, canva
     previousMask = mask;
     previous = key;
   }
-  function publish(pixels?: ImageData) {
+  function publish(pixels?: ImageData, top = 0) {
     if (closed) return;
     let mask = pixels && motions.get(pixels);
     if (pixels && !mask) {
-      mask = { imageWidth: pixels.width, imageHeight: pixels.height, rows: alphaRuns(pixels) };
+      mask = { imageWidth: pixels.width, imageHeight: pixels.height, top, rows: alphaRuns(pixels) };
       motions.set(pixels, mask);
     }
     if (visible !== mask || !mask) queue();
@@ -201,8 +226,13 @@ export function observePetLayout(root: HTMLElement, img: HTMLImageElement, canva
     queue();
   }
   const mutations = new MutationObserver(observeChildren);
-  mutations.observe(root, { childList: true });
-  mutations.observe(canvas, { attributes: true, attributeFilter: ['data-pose'] });
+  // 贴屏边时魔法书可能被菜单临时盖住。保留布局，但立即撤下它的原生点击区。
+  mutations.observe(root, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['data-pose', 'data-interactive'],
+  });
   img.addEventListener('load', queue);
   window.addEventListener('resize', queue);
   observeChildren();

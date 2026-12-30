@@ -1,23 +1,30 @@
-import { petAtTaskbar } from './api';
+import { dockPetForPeek, petAtTaskbar } from './api';
+import rules from '../assets/pet/posture.json';
 import { playClip } from './petClip';
 import { petFrames } from './petFrames';
 import { barePortrait, headLayer, standingHead } from './petHead';
 import { idleEmotion } from './petLayout';
 import { ART_HEIGHT, ART_WIDTH, blinkTimeline, idleTimeline } from './petMotion';
-import { postureCycle, type RestPose } from './petPosture';
+import { postureCycle, type RestPose, type SeatedPlayer } from './petPosture';
+import type { ControlPose } from './petControls';
 import { petSpeech, taskbarPeek } from './petPeek';
+import { readingPlayer } from './petReading';
+import { playSeated, seatedCanvas, seatedDuration } from './petSeated';
 import { playSpell, spellDuration } from './petSpell';
+import type { StandingPlayer } from './petStanding';
 import type { PetHead } from './types';
 
 // 站姿、过渡、坐姿和探头互斥使用同一块画布。资源加载期间保留上一帧。
 export function playPetIdle(
   image: HTMLImageElement,
   canvas: HTMLCanvasElement,
-  publish: (pixels?: ImageData) => void,
+  publish: (pixels?: ImageData, top?: number) => void,
+  changed: (pose: ControlPose) => void,
+  fail: (error: unknown) => void,
 ) {
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
   const head = headLayer(canvas, reduced, publish);
-  let mode: RestPose | 'moving' | 'casting' = 'standing';
+  let mode: RestPose | 'moving' | 'action' = 'standing';
   let timeline = idleTimeline();
   let start = performance.now();
   let timer = 0;
@@ -26,6 +33,8 @@ export function playPetIdle(
   let peek: ReturnType<typeof taskbarPeek> | undefined;
   let speaking = false;
   let interacting = false;
+  let autoMove = false;
+  let held = false;
   const speech = petSpeech((value) => {
     if (speaking === value) return;
     speaking = value;
@@ -38,6 +47,7 @@ export function playPetIdle(
 
   function stop() {
     clearTimeout(timer);
+    delete canvas.dataset.phase;
     head.clear();
     draw = undefined;
     seated = undefined;
@@ -101,7 +111,7 @@ export function playPetIdle(
   }
 
   function restart() {
-    if (closed || mode === 'moving' || mode === 'casting') return;
+    if (closed || mode === 'moving' || mode === 'action') return;
     if (mode === 'peeking') {
       const current = peek;
       void current?.refreshHead().catch(() => {
@@ -131,7 +141,9 @@ export function playPetIdle(
   }
 
   function updateAvailability() {
-    cycle.setBusy(interacting || speaking || document.hidden || reduced.matches);
+    const quiet = document.hidden || reduced.matches;
+    cycle.setBusy(interacting || speaking || quiet, quiet);
+    peek?.setActivity(autoMove, held || interacting || speaking || quiet);
   }
 
   function refresh() {
@@ -139,8 +151,8 @@ export function playPetIdle(
     restart();
   }
 
-  async function cast(signal: AbortSignal) {
-    if (closed || mode !== 'standing' || !draw) return;
+  async function perform(play: StandingPlayer, signal: AbortSignal) {
+    if (closed || mode !== 'standing' || document.hidden || (!draw && !reduced.matches)) return;
     let ownsCanvas = false;
     function resume() {
       if (!ownsCanvas || closed) return;
@@ -151,10 +163,10 @@ export function playPetIdle(
     // 中断时同步归还画布，迟到的解码或计时器不能再盖住新动作。
     signal.addEventListener('abort', resume, { once: true });
     try {
-      await playSpell(canvas, signal, head, () => {
+      await play(canvas, signal, head, () => {
         stop();
         ownsCanvas = true;
-        mode = 'casting';
+        mode = 'action';
       }, publish);
     } finally {
       signal.removeEventListener('abort', resume);
@@ -162,11 +174,37 @@ export function playPetIdle(
     }
   }
 
+  // 保留已经坐稳的底帧。动作期间暂停旧眨眼和换页，结束时按最新选择的头型恢复。
+  const performSeated: SeatedPlayer['play'] = async (action, signal, wake) => {
+    const rest = seated;
+    if (!rest || closed || mode !== 'seated' || document.hidden) return;
+    let ownsCanvas = false;
+    const paint = seatedCanvas(canvas, head, () => {
+      clearTimeout(timer);
+      rest.park();
+      head.clear();
+      mode = 'action';
+      ownsCanvas = true;
+    }, publish);
+    try {
+      await playSeated(action, signal, wake, reduced.matches, paint);
+    } finally {
+      // 拖动已经换掉原坐姿时不能再恢复。隐藏中断也要按动作里的最后一次换头刷新底片。
+      if (ownsCanvas && !closed && seated === rest) {
+        mode = 'seated';
+        canvas.dataset.pose = 'seated';
+        delete canvas.dataset.phase;
+        restart();
+        await rest.refreshHead();
+      }
+    }
+  };
+
   const cycle = postureCycle(
     async (target, transition, signal): Promise<RestPose> => {
       try {
-        if (transition && idleEmotion(image.getAttribute('src') ?? '')) {
-          if (target === 'peeking') {
+        if ((transition || target === 'seated') && idleEmotion(image.getAttribute('src') ?? '')) {
+          if (target === 'peeking' && transition) {
             const controller = taskbarPeek(
               transition,
               canvas,
@@ -177,13 +215,15 @@ export function playPetIdle(
                 seated?.(0);
                 stop();
                 mode = 'moving';
-                // 入场时已经露出的头也可单击，先记下请求，抵达低位后再抬头。
+                // 入场时已经露出的头也可单击，抵达栏沿后才变身。
                 peek = controller;
+                updateAvailability();
                 peek.speak(speaking);
               },
               petAtTaskbar,
               () => cycle.reset(),
               head,
+              changed,
             );
             await controller.enter();
             if (signal.aborted) return 'standing';
@@ -191,10 +231,11 @@ export function playPetIdle(
             return mode;
           }
           const last = await playClip(
-            transition,
+            transition ?? rules.transitions.seated,
             canvas,
             signal,
-            reduced,
+            // 从栏后直接回到坐姿，取坐稳的末帧，不能从站姿重新坐一次。
+            transition ? reduced : { matches: true },
             () => {
               stop();
               mode = 'moving';
@@ -221,7 +262,26 @@ export function playPetIdle(
     },
     () => Math.random(),
     petAtTaskbar,
-    { duration: spellDuration, play: cast },
+    [
+      { duration: spellDuration, play: (signal) => perform(playSpell, signal) },
+      { reading: true, play: (signal, finish) => perform(readingPlayer(finish, reduced.matches), signal) },
+    ],
+    {
+      changed(choice) {
+        // 用户选择躲藏后还可能要合书、坐下和吸附。等真正到达栏沿，才开放变身。
+        if (choice !== 'peeking' || mode === 'peeking') changed(choice);
+      },
+      async dock() {
+        try {
+          await dockPetForPeek();
+          return true;
+        } catch (error) {
+          fail(error);
+          return false;
+        }
+      },
+    },
+    { duration: seatedDuration, play: performSeated },
   );
   updateAvailability();
 
@@ -236,9 +296,19 @@ export function playPetIdle(
   return {
     speech,
     twitch: head.twitch,
-    tap: () => peek?.tap(),
-    setInteracting(value: boolean) {
+    tap() {
+      cycle.finishReading();
+      cycle.wake();
+      peek?.tap();
+    },
+    setInteracting(value: boolean, userActive: boolean) {
       interacting = value;
+      if (userActive) cycle.finishReading();
+      updateAvailability();
+    },
+    setMovement(enabled: boolean, paused: boolean) {
+      autoMove = enabled;
+      held = paused;
       updateAvailability();
     },
     async selectHead(value: PetHead) {
@@ -255,6 +325,11 @@ export function playPetIdle(
       }
     },
     drag: cycle.drag,
+    selectPose(choice: ControlPose) {
+      if (choice === 'gliding') peek?.selectForm(true);
+      else if (choice === 'peeking' && peek) peek.selectForm(false);
+      else cycle.select(choice);
+    },
     reset: cycle.reset,
     drop: cycle.drop,
     dispose() {

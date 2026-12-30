@@ -137,7 +137,7 @@ pub(super) struct ActionBook {
     path: PathBuf,
     state: Mutex<Placement>,
     visible_height: AtomicU32,
-    // 初次启用时才准备第七个 WebView，未使用插件的用户没有常驻开销。
+    // 初次启用时才准备魔法书面板的 WebView，未使用插件的用户没有这部分常驻开销。
     creating: tokio::sync::Mutex<()>,
 }
 

@@ -9,7 +9,7 @@
     if (!ok) throw Error(name);
   };
   // Windows 会节流隐藏窗口的动画时钟。允许完整播放两次坐下、起身和两次探头。
-  const deadline = Date.now() + (label === 'pet' ? 105000 : 35000);
+  const deadline = Date.now() + (['pet', 'pet-controls'].includes(label) ? 135000 : 35000);
   async function waitFor(name, test, expectedConflict = false) {
     while (Date.now() < deadline) {
       const error = find('[role=alert]');
@@ -203,6 +203,16 @@
       await denied('drag_action_book');
     }
     if (label !== 'pet') await denied('take_local_action_notices');
+    if (label !== 'pet') {
+      await denied('set_pet_controls', { request: null });
+      await denied('dock_pet_for_peek');
+      await denied('glide_pet', { delta: 1 });
+    }
+    if (label !== 'pet-controls') {
+      await denied('get_pet_controls');
+      await denied('set_pose_menu', { open: true });
+      await denied('choose_pet_pose', { pose: 'reading' });
+    }
     if (!['settings', 'pet-menu', 'action-book'].includes(label))
       await denied('run_local_action', { id: 'id', label: 'settings' });
     switch (label) {
@@ -267,12 +277,17 @@
         {
           // 只缩短这一测试窗口的姿势等待，过渡、图集、原生位置和像素 IPC 走实际实现。
           const timer = window.setTimeout;
-          let alarm, returnAlarm, spellAlarm;
+          let alarm, returnAlarm, actionAlarm, readingAlarm, formAlarm;
+          let startingReading = false;
           window.setTimeout = (fn, ms, ...args) => {
             const id = timer(fn, ms, ...args);
-            if (ms >= 900000) alarm = { id, fn };
-            if (ms >= 360000 && ms <= 720000) spellAlarm = { id, fn };
+            if (ms >= 900000) {
+              if (startingReading) readingAlarm = { id, fn, ms };
+              else alarm = { id, fn, ms };
+            }
+            if (ms >= 360000 && ms <= 720000) actionAlarm = { id, fn };
             if (ms >= 20000 && ms <= 40000) returnAlarm = { id, fn };
+            if (ms >= 90000 && ms <= 180000) formAlarm = { id, fn };
             return id;
           };
           const trigger = (draw) => {
@@ -355,6 +370,12 @@
             await taskbar(true);
             await waitFor('上屏任务栏吸附', () => invoke('pet_at_taskbar'));
             const before = await taskbar(false);
+            await denied('glide_pet', { delta: 4 }, '步幅无效');
+            requireState(await invoke('glide_pet', { delta: 1 }) === 'moved', '原生水平步进失败');
+            const moved = await taskbar(false);
+            requireState(moved.x === before.x + 1 && moved.anchor === before.edge &&
+              moved.windowBottom === before.windowBottom, '滑动越过当前显示器任务栏');
+            requireState(await invoke('glide_pet', { delta: -1 }) === 'moved', '原生反向步进失败');
             await drop(true);
             await waitFor('第二次坐稳', () => pose('seated') && alarm);
             // 设置窗口也会让后台任务投递回复。先等真实回复全部送到，避免与单击场景共用口型计时。
@@ -386,14 +407,54 @@
             await checkHits('探头', [[152, 575], [208, 575], [200, 537], [208, 208]], 'true,false,true,false');
             await selectHead('hat', 'peeking');
             await selectHead('cat', 'peeking');
+            // 只改变隐藏测试页的可见性。让自动计时器在触发前正常注册，模拟用户开口使滑行暂停。
+            const previousHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+            Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+            document.dispatchEvent(new Event('visibilitychange'));
             returnAlarm = null;
+            await invoke('smoke_pet_motion', { speaking: true });
             await invoke('smoke_pet_motion', { tapped: true });
-            await waitFor('单击后安静探头', () => pose('watching') && returnAlarm);
-            const firstHold = returnAlarm;
+            await waitFor('单击变成猫耳大头', () => pose('gliding') && canvas.dataset.head === 'cat');
+            requireState(['left','right'].includes(canvas.dataset.direction), 'Q 版缺少朝向');
+            await checkHits('Q 版', [[242, 500], [242, 575], [210, 180], [22, 404]], 'true,false,false,false');
+            await selectHead('bare', 'gliding');
+            await selectHead('cat', 'gliding');
+            requireState((await taskbar(false)).center === before.center, '用户开口期间大头仍在移动');
             await invoke('smoke_pet_motion', { tapped: true });
-            await waitFor('再次单击刷新探头时间', () => pose('watching') && returnAlarm !== firstHold);
+            await waitFor('再次单击还原探头', () => pose('peeking') && !canvas.dataset.direction);
+            formAlarm = null;
+            await invoke('smoke_pet_motion', { speaking: false });
+            let restingX = before.x;
+            if (!reduced) {
+              await waitFor('安排自动变身', () => formAlarm);
+              clearTimeout(formAlarm.id);
+              formAlarm.fn();
+              await waitFor('自动切换至 Q 版', () => pose('gliding'));
+              // 从挂载后的设置一直走到真实窗口位移。这里不直接调用 glide_pet，也不手动启用播放器。
+              const sign = canvas.dataset.direction === 'right' ? 1 : -1;
+              const origin = await taskbar(false);
+              await new Promise(resolve => timer(resolve, 1850));
+              const sliding = await taskbar(false);
+              requireState(pose('gliding') && (sliding.center - origin.center) * sign >= 3,
+                '自动移动开启后大头没有向面朝方向滑行');
+              requireState(sliding.anchor === origin.edge && sliding.windowBottom === origin.windowBottom &&
+                sliding.windowBottom <= sliding.screenBottom, '大头自主移动越过原屏幕任务栏');
+              await invoke('smoke_pet_motion', { speaking: true });
+              await new Promise(resolve => timer(resolve, 180));
+              restingX = (await taskbar(false)).x;
+              await new Promise(resolve => timer(resolve, 620));
+              requireState((await taskbar(false)).x === restingX, '交互时大头没有停稳');
+              await invoke('smoke_pet_motion', { speaking: false });
+              await new Promise(resolve => timer(resolve, 1450));
+              const resumed = await taskbar(false);
+              requireState((resumed.x - restingX) * sign >= 2, '交互结束后大头没有继续滑行');
+            }
             await invoke('smoke_pet_motion', { playing: true });
             await waitFor('朗读时抬头', () => pose('talking'));
+            if (!reduced) restingX = (await taskbar(false)).x;
+            if (previousHidden) Object.defineProperty(document, 'hidden', previousHidden);
+            else delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
             await checkHits('抬头', [[152, 575], [202, 575], [200, 537], [208, 208]], 'false,true,true,false');
             await selectHead('bare', 'talking');
             await selectHead('cat', 'talking');
@@ -421,7 +482,7 @@
             await waitFor('探头计时到期后缩回', () => pose('peeking'));
             ctx.getImageData = get;
             const after = await taskbar(false);
-            requireState(before.x === after.x && before.windowBottom === after.windowBottom &&
+            requireState(restingX === after.x && before.windowBottom === after.windowBottom &&
               after.anchor === after.edge && after.windowBottom <= after.screenBottom, '躲藏跨屏或移动了窗口');
             await invoke('smoke_pet_motion', { dragging: true });
             await waitFor('拖动立刻退出躲藏', () => !canvas.dataset.pose);
@@ -443,17 +504,43 @@
               Object.defineProperty(document, 'hidden', { configurable: true, value: !visible });
               document.dispatchEvent(new Event('visibilitychange'));
             };
-            const cast = async () => {
-              await waitFor('安排施法等待', () => spellAlarm && alarm);
-              const next = spellAlarm;
-              spellAlarm = null;
+            const startAction = async (name) => {
+              await waitFor('安排站立小动作', () => actionAlarm && alarm);
+              const next = actionAlarm;
+              actionAlarm = null;
               clearTimeout(next.id);
-              void next.fn();
-              await waitFor('加载施法画布', () => pose('spell'));
+              const random = Math.random;
+              try {
+                // 首次选择施法，之后靠正常的轮换规则进入看书。单独记录阅读到期的闹钟。
+                Math.random = () => 0;
+                startingReading = name === 'reading';
+                readingAlarm = null;
+                void next.fn();
+              } finally {
+                startingReading = false;
+                Math.random = random;
+              }
+              await waitFor('加载站立动作 ' + name, () => pose(name));
+            };
+            const bookOpen = () => {
+              const [r, , b, a] = ctx.getImageData(309, 404, 1, 1).data;
+              return pose('reading') && a > 200 && b > r + 35 &&
+                ctx.getImageData(438, 203, 1, 1).data[3] < 16;
+            };
+            const expectClose = async (reason) => {
+              await waitFor(reason + '，合书后取回法杖', () =>
+                pose('reading') && ctx.getImageData(438, 203, 1, 1).data[3] > 200);
+              await waitFor(reason + '，恢复呼吸', () => !canvas.dataset.pose);
+            };
+            const interruptSpell = async () => {
+              await startAction('spell');
+              await invoke('smoke_pet_motion', { playing: true });
+              await waitFor('朗读打断施法', () => !canvas.dataset.pose);
+              await invoke('smoke_pet_motion', { playing: false });
             };
             try {
               setVisible(false);
-              spellAlarm = null;
+              actionAlarm = null;
               Storage.prototype.getItem = function(key) {
                 return key === 'petImageSize' ? '150' : read.call(this, key);
               };
@@ -464,7 +551,7 @@
               await new Promise(resolve => timer(resolve, 250));
               const beforeCast = await taskbar(false);
               const seatedAlarm = alarm;
-              await cast();
+              await startAction('spell');
               await waitFor('施法时窗口容纳完整杖尖', () => {
                 const box = canvas.getBoundingClientRect();
                 return box.width >= 479 && box.left >= -1 && box.right <= window.innerWidth + 1;
@@ -477,17 +564,53 @@
               await checkHits('施法', [[12, 14], [270, 58], [316, 342]], 'false,true,true');
               await waitFor('乌云随挥杖向右离场', () =>
                 pose('spell') && ctx.getImageData(540, 58, 1, 1).data[3] > 200);
-              await waitFor('施法结束恢复呼吸', () => !canvas.dataset.pose && spellAlarm);
+              await waitFor('施法结束恢复呼吸', () => !canvas.dataset.pose && actionAlarm);
               requireState(seatedAlarm === alarm, '施法重置了坐下时刻');
               const afterCast = await taskbar(false);
               if (beforeCast && afterCast)
                 requireState(beforeCast.center === afterCast.center &&
                   beforeCast.windowBottom === afterCast.windowBottom &&
                   Math.abs(beforeCast.anchor - afterCast.anchor) <= 1, '放大施法画布导致脚底漂移');
-              await cast();
-              await invoke('smoke_pet_motion', { playing: true });
-              await waitFor('朗读打断施法', () => !canvas.dataset.pose);
+              await startAction('reading');
+              await selectHead('bare', 'reading');
+              await selectHead('cat', 'reading');
+              await selectHead('hat', 'reading');
+              await waitFor('收杖后在胸前展开蓝书', bookOpen);
+              await checkHits('看书时书封可点，原杖头位置可穿透',
+                [[12, 14], [438, 203], [309, 404], [316, 342]], 'false,false,true,true');
+              requireState(readingAlarm?.ms === 20 * 60_000, '阅读未按分钟独立计时');
+              await invoke('smoke_pet_motion', { speaking: false, playing: true });
+              await new Promise(resolve => timer(resolve, 3600));
+              requireState(bookOpen() && !actionAlarm, '待听或桌宠朗读意外终止了阅读');
               await invoke('smoke_pet_motion', { playing: false });
+              clearTimeout(readingAlarm.id);
+              readingAlarm.fn();
+              await expectClose('阅读到期');
+              await waitFor('恢复坐下倒计时', () => actionAlarm && alarm !== seatedAlarm);
+              requireState(alarm.ms <= seatedAlarm.ms && seatedAlarm.ms - alarm.ms < 45000,
+                '收书后没有沿用剩余站立时间');
+              const afterReading = await taskbar(false);
+              if (beforeCast && afterReading)
+                requireState(beforeCast.center === afterReading.center &&
+                  beforeCast.windowBottom === afterReading.windowBottom &&
+                  Math.abs(beforeCast.anchor - afterReading.anchor) <= 1, '看书前后脚底漂移');
+              await interruptSpell();
+              await startAction('reading');
+              await waitFor('单击前展开书', bookOpen);
+              await invoke('smoke_pet_motion', { tapped: true });
+              await expectClose('用户单击');
+              await interruptSpell();
+              await startAction('reading');
+              await waitFor('用户说话前展开书', bookOpen);
+              await invoke('smoke_pet_motion', { speaking: true });
+              await expectClose('用户开口');
+              requireState(!actionAlarm, '用户说话时不应安排下一次待机动作');
+              await invoke('smoke_pet_motion', { speaking: false });
+              await interruptSpell();
+              await startAction('reading');
+              await invoke('smoke_pet_motion', { dragging: true });
+              await waitFor('拖动打断看书', () => !canvas.dataset.pose);
+              await drop(false);
             } finally {
               Storage.prototype.getItem = read;
               window.dispatchEvent(new Event('storage'));
@@ -497,6 +620,71 @@
             }
           }
           window.setTimeout = timer;
+          // 桌宠和按钮使用两个隔离的 WebView。鼠标只在此处模拟，控制选择和姿势切换走生产 IPC。
+          const hidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+          try {
+            Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+            document.dispatchEvent(new Event('visibilitychange'));
+            const overPet = () => invoke('smoke_pet_motion', { hovered: true });
+            const width = innerWidth;
+            const height = innerHeight;
+            await overPet();
+            await waitFor('按钮选择坐姿', () => pose('seated'));
+            requireState(innerWidth === width && innerHeight === height, '独立按钮撑大了桌宠窗口');
+            if (!reduced) {
+              await overPet();
+              await waitFor('菜单打瞌睡进入闭眼循环', () => pose('dozing') && canvas.dataset.phase === 'sleep');
+              await selectHead('hat', 'dozing');
+              await checkHits('睡眠', [[212, 377], [247, 526], [7, 31]], 'true,true,false');
+              await selectHead('bare', 'dozing');
+              await selectHead('cat', 'dozing');
+              await invoke('smoke_pet_motion', { tapped: true });
+              await waitFor('点醒进入惊醒段', () => canvas.dataset.phase === 'startle');
+              await waitFor('点醒后回到坐姿', () => pose('seated') && !canvas.dataset.phase);
+              await overPet();
+              await waitFor('菜单伸懒腰', () => pose('stretching') && canvas.dataset.phase === 'stretch');
+              await selectHead('hat', 'stretching');
+              // 手抬到最高时，左拳遮住深色的前檐。摘帽后两只手仍能点击，收手后原处恢复穿透。
+              await waitFor('拳头越过帽檐', () => pose('stretching') &&
+                ctx.getImageData(55, 297, 1, 1).data[0] > 215 &&
+                ctx.getImageData(334, 283, 1, 1).data[0] > 155);
+              await selectHead('bare', 'stretching');
+              const hands = [[61, 305], [334, 283], [238, 552], [8, 192]];
+              await checkHits('伸展双手', hands, 'true,true,true,false');
+              await waitFor('伸展完回到坐姿', () => pose('seated') && !canvas.dataset.phase);
+              await checkHits('双手收回', hands, 'false,false,true,false');
+              await selectHead('hat', 'seated');
+              requireState(innerWidth === width && innerHeight === height, '坐姿小动作更改了桌宠窗口尺寸');
+            }
+            await overPet();
+            await waitFor('手选坐着起身看书', () => pose('reading') &&
+              ctx.getImageData(309, 404, 1, 1).data[3] > 200 &&
+              ctx.getImageData(438, 203, 1, 1).data[3] < 16);
+            await overPet();
+            await waitFor('手选站立收书', () => !canvas.dataset.pose);
+            if (monitor) {
+              await invoke('smoke_taskbar', { align: false, restore: true });
+              await new Promise(resolve => timer(resolve, 400));
+              const original = await taskbar(false);
+              requireState(original.anchor !== original.edge, '手选躲藏需要从未靠栏处开始');
+              await overPet();
+              await waitFor('手选躲进任务栏', () => pose('peeking'));
+              const docked = await taskbar(false);
+              requireState(original.center === docked.center && docked.anchor === docked.edge &&
+                docked.windowBottom <= docked.screenBottom, '手选躲藏越屏或水平位置变化');
+              await overPet();
+              await waitFor('悬浮菜单变成 Q 版', () => pose('gliding'));
+              await overPet();
+              await waitFor('悬浮菜单变回探头', () => pose('peeking'));
+              await overPet();
+              await waitFor('从任务栏退出到站姿', () => !canvas.dataset.pose);
+            }
+            await stepBook(5);
+          } finally {
+            if (hidden) Object.defineProperty(document, 'hidden', hidden);
+            else delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+          }
         }
         break;
       case 'action-book': {
@@ -539,6 +727,19 @@
       case 'settings': {
         focus();
         await waitFor('读取设置', () => find('fieldset'));
+        const movement = Array.from(document.querySelectorAll('.option')).find(b =>
+          b.textContent.includes('Q 版自动移动'));
+        requireState(movement?.getAttribute('aria-pressed') === 'true', '未显示自动移动默认值');
+        for (const enabled of [false, true]) {
+          movement.click();
+          await waitFor('切换自动移动 ' + enabled, () => movement.getAttribute('aria-pressed') === String(enabled));
+          await waitFor('允许保存移动偏好', () => button('保存设置')?.disabled === false);
+          button('保存设置').click();
+          // 数据库先写入，Tauri 配置完成后设置页才解除禁用，必须等本次表单恢复才能点下一次。
+          await Promise.resolve();
+          await waitFor('保存自动移动偏好 ' + enabled, () => find('footer .success') && !find('fieldset').disabled);
+          requireState((await invoke('get_settings')).pet_auto_move === enabled, '自动移动偏好没有写入');
+        }
         button('记忆').click();
         await waitFor(
           '五份记忆文档',
@@ -685,16 +886,75 @@
         );
         break;
       }
+      case 'pet-controls': {
+        const active = () => find('.pet-controls.visible');
+        const headButton = () => find('.control.head');
+        const hit = (x, y) => invoke('smoke_control_point', { x, y });
+        await waitFor('鼠标触发独立按钮窗口', active);
+        await denied('choose_pet_pose', { pose: 'standing' }, '展开动作菜单');
+        const bounds = headButton().getBoundingClientRect();
+        requireState(!(await hit(bounds.left + 1, bounds.top + 1)), '圆形按钮的透明边角遮住了桌面');
+        requireState(await hit(bounds.left + 18, bounds.top + 18), '头饰按钮未命中');
+        const initial = headButton().dataset.head;
+        const nextHead = { hat: 'cat', cat: 'bare', bare: 'hat' };
+        let current = initial;
+        for (let n = 0; n < 3; n++) {
+          current = nextHead[current];
+          headButton().click();
+          await waitFor('头饰轮换并保存 ' + current, async () =>
+            headButton()?.dataset.head === current &&
+            (await invoke('get_pet_controls'))?.head === current &&
+            (await invoke('get_settings')).pet_head === current);
+        }
+        requireState(current === initial, '头饰未回到原档');
+        const select = async (from, to) => {
+          await waitFor('选择动作前当前姿势 ' + from, async () =>
+            active() && (await invoke('get_pet_controls'))?.pose === from);
+          const trigger = find('.control.motion');
+          requireState(trigger.getAttribute('aria-expanded') === 'false', '二级菜单意外提前出现');
+          const menu = find('.flyout').getBoundingClientRect();
+          requireState(!(await hit(menu.left + 25, menu.top + 20)), '菜单收起后仍拦截鼠标');
+          const icon = trigger.getBoundingClientRect();
+          requireState(await hit(icon.left + 18, icon.top + 18), '未命中动作按钮');
+          await waitFor('悬停时展开动作菜单', () => find('.flyout.expanded'));
+          await waitFor('展开后菜单可点', () => hit(menu.left + 25, menu.top + 20));
+          const list = Array.from(document.querySelectorAll('.choices button'));
+          const docked = from === 'peeking' || from === 'gliding';
+          const seated = ['seated', 'dozing', 'stretching'].includes(from);
+          requireState(list.length === (docked ? 2 : seated ? 6 : 4) && list.find(b => b.getAttribute('aria-pressed') === 'true')
+            ?.dataset.pose === from, '选中标记和当前动作不一致');
+          if (docked) requireState(list.map(b => b.dataset.pose).join() === 'peeking,gliding',
+            '任务栏形态选择不正确');
+          const item = docked && to === 'standing' ? find('.exit-taskbar') : list.find(b => b.dataset.pose === to);
+          requireState(item && !item.disabled, '目标动作不可选 ' + to);
+          const box = item.getBoundingClientRect();
+          requireState(box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+            '动作菜单被独立窗口裁切');
+          requireState(await hit(box.left + 16, box.top + box.height / 2), '动作行无法命中 ' + to);
+          item.click();
+          await waitFor('选定后收起独立按钮 ' + to, () => !active());
+        };
+        await select('standing', 'seated');
+        if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          await select('seated', 'dozing');
+          await select('seated', 'stretching');
+        }
+        await select('seated', 'reading');
+        await select('reading', 'standing');
+        await waitFor('检查当前屏幕是否可以躲藏', async () => active() || (await stepBook()) >= 5);
+        if (active()) {
+          await select('standing', 'peeking');
+          await select('peeking', 'gliding');
+          await select('gliding', 'peeking');
+          await select('peeking', 'standing');
+        }
+        await waitBook(5);
+        break;
+      }
       case 'pet-menu':
         await waitFor('菜单', () => find('.pet-menu')?.textContent.includes('主动对话'));
         requireState(!button('快捷动作'), '无登记项时快捷入口仍在');
-        await waitFor('菜单头型', () => find('.head-picker [data-head=hat][aria-pressed=true]'));
-        for (const head of ['cat', 'bare', 'hat']) {
-          find('.head-picker [data-head=' + head + ']').click();
-          await waitFor('菜单即时换头 ' + head, async () =>
-            find('.head-picker [data-head=' + head + '][aria-pressed=true]:enabled') &&
-            (await invoke('get_settings')).pet_head === head);
-        }
+        requireState(!find('.head-picker'), '右键菜单仍有旧头饰入口');
         await waitFor('快捷动作入口', () => button('快捷动作'));
         const menuRows = await invoke('list_quick_actions');
         requireState(

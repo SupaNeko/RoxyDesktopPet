@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "应用窗口只订阅后端事件并检查可见性",
-  "windows": ["pet", "pet-menu", "action-book", "settings", "todos", "history", "usage"],
+  "windows": ["pet", "pet-menu", "pet-controls", "action-book", "settings", "todos", "history", "usage"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",

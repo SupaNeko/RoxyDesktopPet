@@ -109,6 +109,17 @@ describe('桌宠显示和设置', () => {
     });
     expect(petImage('不存在', 'happy')).toBe('/roxy-happy.png');
   });
+  it('Q 版只传可见行，缩放和留白不改变任务栏裁切线', () => {
+    for (const scale of [.6, 1, 1.5]) {
+      const box = { x: 8, y: 19, width: 484 * scale + 16, height: 581 * scale };
+      const full = containImage(box, 484, 581);
+      const head = containImage(box, 484, 581, 252, 320);
+      expect(head.x).toBeCloseTo(full.x);
+      expect(head.width).toBeCloseTo(full.width);
+      expect(head.y).toBeCloseTo(full.y + 252 * scale);
+      expect(head.y + head.height).toBeCloseTo(full.y + 572 * scale);
+    }
+  });
   it('损坏的显示设置不会把桌宠缩成零像素', () => {
     expect(displayValue('petImageSize', 'bad')).toBe(100);
     expect(displayValue('petImageSize', '0')).toBe(60);

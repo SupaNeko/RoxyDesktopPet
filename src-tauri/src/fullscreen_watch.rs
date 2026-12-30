@@ -50,6 +50,7 @@ async fn tick(app: &AppHandle) -> Result<(), String> {
     if fullscreen_here && !hidden_by_us {
         HIDDEN_BY_FULLSCREEN.store(true, Ordering::SeqCst);
         crate::action_book::close(app);
+        crate::pet_controls::dismiss(app);
         let _ = pet.hide();
         log_info!("fullscreen watch: 检测到全屏应用，隐藏桌宠");
     } else if !fullscreen_here && hidden_by_us {

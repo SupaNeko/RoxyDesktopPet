@@ -1,5 +1,6 @@
 import rules from '../assets/pet/posture.json';
 import { clipPlayer, sinkSeated } from './petClip';
+import { glidePlayer } from './petGlide';
 import type { Transition } from './petPosture';
 import type { HeadPlayback } from './petHead';
 
@@ -8,11 +9,12 @@ export function taskbarPeek(
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
   reduced: MediaQueryList,
-  publish: (pixels: ImageData) => void,
+  publish: (pixels: ImageData, top?: number) => void,
   begin: () => void,
   atTaskbar: () => Promise<boolean>,
   leave: () => void,
   head?: HeadPlayback,
+  changed: (pose: 'peeking' | 'gliding') => void = () => {},
 ) {
   const player = clipPlayer(
     transition,
@@ -37,6 +39,13 @@ export function taskbarPeek(
   let busy = true;
   let blinkTimer = 0;
   let returnTimer = 0;
+  let formTimer = 0;
+  let checkTimer = 0;
+  let gliding = false;
+  let wantGlide = false;
+  let transforming = false;
+  let held = false;
+  const glide = glidePlayer(canvas, signal, reduced, publish, leave, head);
   const quiet = () => document.hidden || reduced.matches;
   const delay = ([min, max]: number[]) => Math.round((min + (max - min) * Math.random()) * 1000);
 
@@ -44,15 +53,63 @@ export function taskbarPeek(
     clearTimeout(returnTimer);
     returnTimer = 0;
   }
-  signal.addEventListener('abort', () => {
-    clearTimeout(blinkTimer);
-    cancelReturn();
-  }, { once: true });
+  function cancelForm() {
+    clearTimeout(formTimer);
+    formTimer = 0;
+  }
+  function armForm() {
+    if (
+      signal.aborted ||
+      held ||
+      speaking ||
+      quiet() ||
+      busy ||
+      formTimer ||
+      gliding !== wantGlide ||
+      (!gliding && (raised || attentive))
+    )
+      return;
+    const current = gliding;
+    formTimer = window.setTimeout(
+      () => {
+        formTimer = 0;
+        if (!held && !speaking && !quiet() && gliding === current) selectForm(!current);
+      },
+      current ? delay(rules.glide.minutes) * 60 : delay(rules.glide.afterSeconds),
+    );
+  }
+  // 移动被关闭时仍需检查任务栏，移除屏幕或更改任务栏布局后不能在半空停留。
+  function checkLane() {
+    clearTimeout(checkTimer);
+    if (!gliding || signal.aborted || document.hidden) return;
+    checkTimer = window.setTimeout(async () => {
+      const safe = await atTaskbar().catch(() => false);
+      if (!gliding || signal.aborted || transforming) return;
+      if (!safe) leave();
+      else checkLane();
+    }, rules.glide.checkSeconds * 1000);
+  }
+  signal.addEventListener(
+    'abort',
+    () => {
+      clearTimeout(blinkTimer);
+      clearTimeout(checkTimer);
+      cancelForm();
+      cancelReturn();
+    },
+    { once: true },
+  );
 
   // 探出身子和张口独立。只从抬稳且说完的那一刻计时，眨眼、换头和可见性变化不续期。
   function schedule() {
     clearTimeout(blinkTimer);
     if (busy || signal.aborted) return;
+    if (gliding !== wantGlide) {
+      void play('transform');
+      return;
+    }
+    armForm();
+    if (gliding) return;
     if (raised !== attentive) {
       void play('move');
       return;
@@ -71,7 +128,7 @@ export function taskbarPeek(
   }
 
   // 同一时刻仅有一个播放循环。抬头和缩回始终播到相接的端点，眼睑与口型可提前回到静止帧。
-  async function play(action: 'blink' | 'talk' | 'move') {
+  async function play(action: 'blink' | 'talk' | 'move' | 'transform') {
     busy = true;
     try {
       if (action !== 'talk') {
@@ -79,14 +136,28 @@ export function taskbarPeek(
         if (signal.aborted) return;
         if (!valid) return leave();
       }
-      if (raised !== attentive) {
+      if (gliding !== wantGlide) {
+        transforming = true;
+        clearTimeout(checkTimer);
+        const next = wantGlide;
+        if (next) player.park();
+        await glide.transform(next, player.refreshHead);
+        if (signal.aborted) return;
+        gliding = next;
+        transforming = false;
+        changed(next ? 'gliding' : 'peeking');
+        checkLane();
+      } else if (raised !== attentive) {
         const next = attentive;
         await player.play(next ? 'raise' : 'lower');
         raised = next;
-      } else if (action !== 'move' && !quiet()) {
+      } else if ((action === 'talk' || action === 'blink') && !quiet() && !gliding) {
         const talking = action === 'talk';
         const part = talking ? 'talk' : raised ? 'watch' : 'idle';
-        await player.play(part, () => raised !== attentive || talking !== speaking || quiet());
+        await player.play(
+          part,
+          () => wantGlide || raised !== attentive || talking !== speaking || quiet(),
+        );
       }
       if (signal.aborted) return;
       busy = false;
@@ -96,9 +167,11 @@ export function taskbarPeek(
     }
   }
 
-  function attend() {
+  function selectForm(value: boolean) {
     if (signal.aborted) return;
-    attentive = true;
+    wantGlide = value;
+    attentive = speaking && !value;
+    cancelForm();
     cancelReturn();
     schedule();
   }
@@ -115,15 +188,34 @@ export function taskbarPeek(
       busy = false;
       schedule();
     },
-    tap: attend,
+    tap() {
+      if (!transforming) selectForm(!wantGlide);
+    },
+    selectForm,
     speak(value: boolean) {
       if (signal.aborted || value === speaking) return;
       speaking = value;
-      if (value) attend();
+      if (value) selectForm(false);
       else schedule();
     },
-    refresh: schedule,
-    refreshHead: player.refreshHead,
+    setActivity(autoMove: boolean, busy: boolean) {
+      glide.setActivity(autoMove, busy);
+      if (held === busy) return;
+      held = busy;
+      if (held) cancelForm();
+      else armForm();
+    },
+    refresh() {
+      if (quiet()) cancelForm();
+      glide.refresh();
+      checkLane();
+      schedule();
+    },
+    async refreshHead() {
+      if (transforming || signal.aborted) return;
+      if (gliding) glide.refresh();
+      else await player.refreshHead();
+    },
   };
 }
 

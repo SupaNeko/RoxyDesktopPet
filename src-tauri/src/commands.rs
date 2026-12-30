@@ -46,6 +46,7 @@ pub async fn delete_todo(
 
 #[tauri::command]
 pub fn show_pet_menu(app: AppHandle, x: f64, y: f64) -> Result<(), String> {
+    crate::pet_controls::dismiss(&app);
     let pet = app
         .get_webview_window("pet")
         .ok_or_else(|| "桌宠窗口不存在".to_string())?;
